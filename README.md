@@ -1,36 +1,50 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Pixel Room
 
-## Getting Started
+Next.js + Supabase Realtime Broadcast の共同ピクセルアート雛形です。最大10人程度の小さな部屋を想定しています。
 
-First, run the development server:
+## 起動
 
 ```bash
+npm install
 npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+ブラウザで `http://localhost:3000` を開きます。
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+## 現在の機能
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+- 部屋キーで入室、招待リンクをコピー
+- 32 x 32 の共同ピクセルキャンバス
+- ペン、バケツ、直線、四角、円ツール
+- 色の追加と、削除モードで安全に削除できるパレット
+- Ctrl+Z / Undo ボタンによる直前操作の取り消し
+- Ctrl+Y / Ctrl+Shift+Z / Redo ボタンによるやり直し
+- キャンバスホバー時の塗り位置プレビュー
+- PNG保存
+- Supabase Realtime 設定時のピクセル、パレット、カーソル、参加者同期
+- Supabase未設定時のローカル保存モード
 
-## Learn More
+## Supabase を使う場合
 
-To learn more about Next.js, take a look at the following resources:
+1. Supabaseで新しいプロジェクトを作成します。
+2. Project Settings > API から URL と anon public key を確認します。
+3. `.env.local.example` を `.env.local` にコピーして値を入れます。
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+```bash
+NEXT_PUBLIC_SUPABASE_URL=...
+NEXT_PUBLIC_SUPABASE_ANON_KEY=...
+```
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+4. `npm run dev` を再起動します。
 
-## Deploy on Vercel
+環境変数が空のときはローカル保存だけで動きます。環境変数を入れると、同じ部屋キーに入ったブラウザ同士でピクセル、パレット、カーソル、参加者が同期されます。
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+## DB永続化を足す場合
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+`supabase/schema.sql` を Supabase SQL Editor に貼り付けます。この雛形の現在の画面は Broadcast 中心なので、DBの rooms / room_members / pixel_ops は次の段階で API Route や Server Actions から使います。
+
+## 次に作るもの
+
+最終MVPの実装手順は [`docs/mvp-implementation-plan.md`](docs/mvp-implementation-plan.md) に整理しています。
+
+優先順は、透明セル・サイズ選択・ズーム・スポイトなどのローカル描画仕様を先に合わせ、その後にログイン不要の部屋API、最大10人制限、1時間無人削除、作品ファイル保存/読込を追加します。
