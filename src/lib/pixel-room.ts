@@ -1,6 +1,10 @@
-export const BOARD_SIZE = 32;
-export const PIXEL_COUNT = BOARD_SIZE * BOARD_SIZE;
-export const EMPTY_PIXEL = "#f8fafc";
+export const CANVAS_SIZES = [16, 32, 64, 128, 256] as const;
+export type CanvasSize = (typeof CANVAS_SIZES)[number];
+export type PixelColor = string | null;
+
+export const DEFAULT_CANVAS_SIZE: CanvasSize = 32;
+export const EMPTY_PIXEL: PixelColor = null;
+export const LEGACY_EMPTY_PIXEL = "#f8fafc";
 export const DEFAULT_ROOM_ID = "studio-demo";
 export const ROOM_STORAGE_PREFIX = "pixel-room:snapshot:";
 
@@ -30,16 +34,33 @@ export const USER_COLORS = [
   "#be185d",
 ] as const;
 
-export function createEmptyPixels() {
-  return Array<string>(PIXEL_COUNT).fill(EMPTY_PIXEL);
+export function isCanvasSize(value: unknown): value is CanvasSize {
+  return typeof value === "number" && CANVAS_SIZES.includes(value as CanvasSize);
 }
 
-export function toIndex(x: number, y: number) {
-  return y * BOARD_SIZE + x;
+export function safeCanvasSize(value: unknown): CanvasSize {
+  const numericValue = typeof value === "string" ? Number(value) : value;
+  return isCanvasSize(numericValue) ? numericValue : DEFAULT_CANVAS_SIZE;
 }
 
-export function isInsideBoard(x: number, y: number) {
-  return x >= 0 && y >= 0 && x < BOARD_SIZE && y < BOARD_SIZE;
+export function getPixelCount(canvasSize: CanvasSize) {
+  return canvasSize * canvasSize;
+}
+
+export function createEmptyPixels(canvasSize: CanvasSize = DEFAULT_CANVAS_SIZE): PixelColor[] {
+  return Array<PixelColor>(getPixelCount(canvasSize)).fill(EMPTY_PIXEL);
+}
+
+export function toIndex(canvasSize: CanvasSize, x: number, y: number) {
+  return y * canvasSize + x;
+}
+
+export function isInsideBoard(canvasSize: CanvasSize, x: number, y: number) {
+  return x >= 0 && y >= 0 && x < canvasSize && y < canvasSize;
+}
+
+export function inferCanvasSizeFromPixelCount(pixelCount: number) {
+  return CANVAS_SIZES.find((size) => getPixelCount(size) === pixelCount) ?? null;
 }
 
 export function safeRoomId(input: string) {

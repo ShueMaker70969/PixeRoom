@@ -17,17 +17,23 @@ This plan turns the agreed Pixel Art Room context into implementation steps. The
 - PNG export with selectable scale.
 - `.pixelroom` project file export/import, imported as a new room.
 
+## Progress
+
+Completed:
+
+- Local canvas parity: transparent pixels, transparent eraser, eyedropper, selectable canvas size, zoom, and personal palette.
+- Export/import parity: selectable PNG scale and `.pixelroom` project file export/import as a new room.
+
+Remaining:
+
+- Server-backed room lifecycle: login-free create/join, link-only and password rooms, full/deleted states, participant heartbeat, and cleanup.
+- Final Realtime model: private channel secret after join, persisted pixel changes, editable user color, and color-only cursors across authorized participants.
+
 ## Current Gaps
 
-- Canvas size is fixed at 32x32.
-- Empty pixels are represented as a near-white color, not transparency.
-- Eraser and eyedropper tools are missing.
-- PNG export scale is hard-coded.
-- `.pixelroom` export/import is missing.
-- Palette is currently broadcast and included in snapshots, but the final spec makes it personal.
-- Remote cursor rendering currently displays participant names; final spec uses color-only cursors.
-- User color is derived from client ID and cannot be changed.
-- Room creation/join is only a room key flow; there is no access mode, password validation, full-room state, deleted-room state, or server-backed room lifecycle.
+- User color is derived from client ID and cannot be changed yet.
+- Room creation/join is still only a local room key flow; there is no access mode, password validation, full-room state, deleted-room state, or server-backed room lifecycle yet.
+- Realtime channels are still named by public room ID until the room API returns a private channel secret.
 - Supabase schema currently assumes authenticated users, owners, members, roles, and shared palettes, which conflicts with the login-free MVP.
 
 ## Recommended Architecture
