@@ -2,6 +2,7 @@
 
 import type { RealtimeChannel } from "@supabase/supabase-js";
 import {
+  Fragment,
   type ChangeEvent,
   type FormEvent,
   type MouseEvent as ReactMouseEvent,
@@ -45,7 +46,35 @@ type SelectionToolMode = "select-rect" | "select-ellipse" | "select-lasso" | "se
 type ToolMode = PaintToolMode | SelectionToolMode;
 type ToneMode = "shadow" | "light";
 type WandMode = "all" | "contiguous";
+type LayerBlendMode = "normal" | "multiply" | "screen" | "overlay" | "add";
 type SelectionCombineMode = "replace" | "add" | "subtract";
+type TimelineFrame = {
+  id: string;
+  label: string;
+  durationMs: number;
+};
+
+type FrameLayerMap = Record<string, PixelLayer[]>;
+
+type ContextMenuState = {
+  id: string;
+  x: number;
+  y: number;
+};
+
+type LayerUpdateOptions = {
+  syncFrame?: boolean;
+  deferRender?: boolean;
+};
+
+type CellCommitOptions = {
+  recordHistory?: boolean;
+  broadcast?: boolean;
+  operation?: string;
+  blend?: boolean;
+  respectSelection?: boolean;
+  deferRender?: boolean;
+};
 
 type PixelChange = Point & {
   color: PixelColor;
@@ -76,6 +105,7 @@ type BatchPayload = {
   clientId: string;
   userName: string;
   operation: string;
+  frameId?: string;
   at: number;
 };
 
@@ -84,6 +114,9 @@ type SnapshotPayload = {
   layers?: PixelLayer[];
   activeLayerId?: string;
   pixels?: PixelColor[];
+  frames?: TimelineFrame[];
+  activeFrameId?: string;
+  frameLayersById?: FrameLayerMap;
   clientId: string;
   at: number;
 };
@@ -93,6 +126,7 @@ type LayersPayload = {
   layers: PixelLayer[];
   clientId: string;
   operation: string;
+  frameId?: string;
   at: number;
 };
 
@@ -123,6 +157,8 @@ type PixelLayer = {
   id: string;
   name: string;
   visible: boolean;
+  opacity: number;
+  blendMode: LayerBlendMode;
   pixels: PixelColor[];
 };
 
@@ -130,13 +166,25 @@ type StoredRoomState = {
   canvasSize: CanvasSize;
   layers: PixelLayer[];
   activeLayerId: string;
+  frames: TimelineFrame[];
+  activeFrameId: string;
+  frameLayersById: FrameLayerMap;
 };
 
 type ProjectLayerFile = {
   id: string;
   name: string;
   visible: boolean;
+  opacity?: number;
+  blendMode?: LayerBlendMode;
   pixels: Record<string, string>;
+};
+
+type ProjectFrameFile = {
+  id: string;
+  label: string;
+  durationMs: number;
+  layers: ProjectLayerFile[];
 };
 
 type ProjectFile = {
@@ -144,6 +192,8 @@ type ProjectFile = {
   canvasSize: CanvasSize;
   activeLayerId: string;
   layers: ProjectLayerFile[];
+  frames?: ProjectFrameFile[];
+  activeFrameId?: string;
 };
 
 
@@ -174,7 +224,21 @@ const BRUSH_SIZE_MIN = 1;
 const BRUSH_SIZE_MAX = 32;
 const WAND_THRESHOLD_MIN = 0;
 const WAND_THRESHOLD_MAX = 100;
+const DEFAULT_LAYER_OPACITY = 100;
+const DEFAULT_LAYER_BLEND_MODE: LayerBlendMode = "normal";
+const LAYER_BLEND_MODE_OPTIONS: Array<{ id: LayerBlendMode; label: string }> = [
+  { id: "normal", label: "Normal" },
+  { id: "multiply", label: "Multiply" },
+  { id: "screen", label: "Screen" },
+  { id: "overlay", label: "Overlay" },
+  { id: "add", label: "Add" },
+];
 const SELECTION_MARCH_INTERVAL_MS = 120;
+const TIMELINE_LAYER_COLUMN_WIDTH = 300;
+const TIMELINE_FRAME_COLUMN_WIDTH = 72;
+const INITIAL_TIMELINE_FRAMES: TimelineFrame[] = [{ id: "frame-1", label: "Frame 1", durationMs: 100 }];
+const CONTEXT_MENU_WIDTH = 150;
+const CONTEXT_MENU_HEIGHT = 92;
 
 const TOOLS: Array<{
   id: ToolMode;
@@ -183,19 +247,19 @@ const TOOLS: Array<{
   spriteIndex?: number;
   fallbackIcon?: string;
 }> = [
-  { id: "pencil", label: "ペン", shortcut: "B", spriteIndex: 0 },
-  { id: "tone", label: "影/光", shortcut: "S", spriteIndex: 7 },
-  { id: "eraser", label: "消しゴム", shortcut: "E", spriteIndex: 1 },
-  { id: "fill", label: "バケツ", shortcut: "G", spriteIndex: 2 },
-  { id: "line", label: "直線", shortcut: "L", spriteIndex: 3 },
-  { id: "rectangle", label: "四角", shortcut: "U", spriteIndex: 4 },
-  { id: "circle", label: "円", shortcut: "Shift+U", spriteIndex: 5 },
-  { id: "eyedropper", label: "スポイト", shortcut: "I", spriteIndex: 6 },
-  { id: "select-rect", label: "四角選択", shortcut: "M", spriteIndex: 10 },
-  { id: "select-ellipse", label: "円選択", shortcut: "Shift+M", spriteIndex: 11 },
-  { id: "select-lasso", label: "ラッソ", shortcut: "Q", spriteIndex: 9 },
-  { id: "select-polygon", label: "ポリゴンラッソ", shortcut: "Shift+Q", spriteIndex: 9 },
-  { id: "magic-wand", label: "マジックウォンド", shortcut: "W", spriteIndex: 8 },
+  { id: "pencil", label: "Pencil", shortcut: "B", spriteIndex: 0 },
+  { id: "tone", label: "Shadow/Light", shortcut: "S", spriteIndex: 7 },
+  { id: "eraser", label: "Eraser", shortcut: "E", spriteIndex: 1 },
+  { id: "fill", label: "Fill", shortcut: "G", spriteIndex: 2 },
+  { id: "line", label: "Line", shortcut: "L", spriteIndex: 3 },
+  { id: "rectangle", label: "Rectangle", shortcut: "U", spriteIndex: 4 },
+  { id: "circle", label: "Ellipse", shortcut: "Shift+U", spriteIndex: 5 },
+  { id: "eyedropper", label: "Eyedropper", shortcut: "I", spriteIndex: 6 },
+  { id: "select-rect", label: "Rectangle Select", shortcut: "M", spriteIndex: 10 },
+  { id: "select-ellipse", label: "Ellipse Select", shortcut: "Shift+M", spriteIndex: 11 },
+  { id: "select-lasso", label: "Lasso", shortcut: "Q", spriteIndex: 9 },
+  { id: "select-polygon", label: "Polygon Lasso", shortcut: "Shift+Q", spriteIndex: 9 },
+  { id: "magic-wand", label: "Magic Wand", shortcut: "W", spriteIndex: 8 },
 ];
 
 const SHAPE_TOOL_GROUP: ToolMode[] = ["rectangle", "circle"];
@@ -208,14 +272,14 @@ const TOOL_GROUPS: Array<{
   shortcut?: string;
   tools: ToolMode[];
 }> = [
-  { id: "pencil", label: "ペン", primaryTool: "pencil", shortcut: "B", tools: ["pencil"] },
-  { id: "tone", label: "影/光", primaryTool: "tone", shortcut: "S", tools: ["tone"] },
-  { id: "eraser", label: "消しゴム", primaryTool: "eraser", shortcut: "E", tools: ["eraser"] },
-  { id: "fill", label: "バケツ", primaryTool: "fill", shortcut: "G", tools: ["fill"] },
-  { id: "line", label: "直線", primaryTool: "line", shortcut: "L", tools: ["line"] },
-  { id: "shape", label: "四角 / 円", primaryTool: "rectangle", shortcut: "U / Shift+U", tools: SHAPE_TOOL_GROUP },
-  { id: "eyedropper", label: "スポイト", primaryTool: "eyedropper", shortcut: "I", tools: ["eyedropper"] },
-  { id: "selection", label: "選択", primaryTool: "select-rect", shortcut: "M / Shift+M / Q / Shift+Q / W", tools: SELECTION_TOOL_GROUP },
+  { id: "pencil", label: "Pencil", primaryTool: "pencil", shortcut: "B", tools: ["pencil"] },
+  { id: "tone", label: "Shadow/Light", primaryTool: "tone", shortcut: "S", tools: ["tone"] },
+  { id: "eraser", label: "Eraser", primaryTool: "eraser", shortcut: "E", tools: ["eraser"] },
+  { id: "fill", label: "Fill", primaryTool: "fill", shortcut: "G", tools: ["fill"] },
+  { id: "line", label: "Line", primaryTool: "line", shortcut: "L", tools: ["line"] },
+  { id: "shape", label: "Shapes", primaryTool: "rectangle", shortcut: "U / Shift+U", tools: SHAPE_TOOL_GROUP },
+  { id: "eyedropper", label: "Eyedropper", primaryTool: "eyedropper", shortcut: "I", tools: ["eyedropper"] },
+  { id: "selection", label: "Selection", primaryTool: "select-rect", shortcut: "M / Shift+M / Q / Shift+Q / W", tools: SELECTION_TOOL_GROUP },
 ];
 
 function getToolConfig(toolId: ToolMode) {
@@ -317,6 +381,10 @@ function isSelectionTool(tool: ToolMode): tool is SelectionToolMode {
 
 function usesSelectionMask(tool: ToolMode) {
   return tool === "pencil" || tool === "tone" || tool === "eraser" || tool === "fill" || tool === "line" || tool === "rectangle" || tool === "circle";
+}
+
+function supportsLockAlpha(tool: ToolMode) {
+  return usesSelectionMask(tool) && tool !== "tone";
 }
 
 function getSelectionCombineMode(button: number, shiftKey: boolean): SelectionCombineMode {
@@ -432,6 +500,76 @@ function blendSourceOver(destination: PixelColor, source: PixelColor): PixelColo
   );
 }
 
+function scalePixelAlpha(color: PixelColor, opacity: number): PixelColor {
+  const channels = getColorChannels(color);
+
+  if (!channels || channels.alpha <= 0) {
+    return EMPTY_PIXEL;
+  }
+
+  const opacityRatio = clampNumber(opacity, 0, 100) / 100;
+  return rgbaToPixelColor(channels.red, channels.green, channels.blue, channels.alpha * opacityRatio);
+}
+
+function blendChannel(destination: number, source: number, mode: LayerBlendMode) {
+  if (mode === "multiply") {
+    return (destination * source) / 255;
+  }
+
+  if (mode === "screen") {
+    return 255 - ((255 - destination) * (255 - source)) / 255;
+  }
+
+  if (mode === "overlay") {
+    return destination < 128
+      ? (2 * destination * source) / 255
+      : 255 - (2 * (255 - destination) * (255 - source)) / 255;
+  }
+
+  if (mode === "add") {
+    return Math.min(255, destination + source);
+  }
+
+  return source;
+}
+
+function blendWithMode(destination: PixelColor, source: PixelColor, mode: LayerBlendMode): PixelColor {
+  if (mode === "normal") {
+    return blendSourceOver(destination, source);
+  }
+
+  const sourceChannels = getColorChannels(source);
+
+  if (!sourceChannels || sourceChannels.alpha <= 0) {
+    return destination;
+  }
+
+  const destinationChannels = getColorChannels(destination);
+
+  if (!destinationChannels || destinationChannels.alpha <= 0) {
+    return rgbaToPixelColor(sourceChannels.red, sourceChannels.green, sourceChannels.blue, sourceChannels.alpha);
+  }
+
+  const sourceAlpha = sourceChannels.alpha / 255;
+  const destinationAlpha = destinationChannels.alpha / 255;
+  const outputAlpha = sourceAlpha + destinationAlpha * (1 - sourceAlpha);
+
+  if (outputAlpha <= 0) {
+    return EMPTY_PIXEL;
+  }
+
+  const blendedRed = blendChannel(destinationChannels.red, sourceChannels.red, mode);
+  const blendedGreen = blendChannel(destinationChannels.green, sourceChannels.green, mode);
+  const blendedBlue = blendChannel(destinationChannels.blue, sourceChannels.blue, mode);
+
+  return rgbaToPixelColor(
+    (blendedRed * sourceAlpha + destinationChannels.red * destinationAlpha * (1 - sourceAlpha)) / outputAlpha,
+    (blendedGreen * sourceAlpha + destinationChannels.green * destinationAlpha * (1 - sourceAlpha)) / outputAlpha,
+    (blendedBlue * sourceAlpha + destinationChannels.blue * destinationAlpha * (1 - sourceAlpha)) / outputAlpha,
+    outputAlpha * 255,
+  );
+}
+
 function getSwatchBackground(color: string) {
   return {
     backgroundColor: "#f6f8fb",
@@ -479,7 +617,9 @@ function sanitizePixelArray(
   }
 
   return pixels;
-}function makeLayerId() {
+}
+
+function makeLayerId() {
   if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
     return "layer-" + crypto.randomUUID();
   }
@@ -487,17 +627,62 @@ function sanitizePixelArray(
   return "layer-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8);
 }
 
-function createPixelLayer(canvasSize: CanvasSize, name: string, pixels?: PixelColor[], id = makeLayerId(), visible = true): PixelLayer {
+function makeFrameId() {
+  if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
+    return "frame-" + crypto.randomUUID();
+  }
+
+  return "frame-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8);
+}
+
+function createPixelLayer(
+  canvasSize: CanvasSize,
+  name: string,
+  pixels?: PixelColor[],
+  id = makeLayerId(),
+  visible = true,
+  opacity = DEFAULT_LAYER_OPACITY,
+  blendMode: LayerBlendMode = DEFAULT_LAYER_BLEND_MODE,
+): PixelLayer {
   return {
     id,
     name,
     visible,
+    opacity: sanitizeLayerOpacity(opacity),
+    blendMode: sanitizeLayerBlendMode(blendMode),
     pixels: pixels ?? createEmptyPixels(canvasSize),
   };
 }
 
 function createDefaultLayers(canvasSize: CanvasSize, pixels?: PixelColor[]) {
   return [createPixelLayer(canvasSize, "Layer 1", pixels ?? createEmptyPixels(canvasSize), "layer-1", true)];
+}
+
+function cloneLayer(layer: PixelLayer): PixelLayer {
+  return {
+    ...layer,
+    pixels: [...layer.pixels],
+  };
+}
+
+function cloneLayers(layers: PixelLayer[]) {
+  return layers.map(cloneLayer);
+}
+
+function cloneTimelineFrames(frames: TimelineFrame[]) {
+  return frames.map((frame) => ({ ...frame }));
+}
+
+function cloneFrameLayerMap(frameLayersById: FrameLayerMap): FrameLayerMap {
+  return Object.fromEntries(
+    Object.entries(frameLayersById).map(([frameId, frameLayers]) => [frameId, cloneLayers(frameLayers)]),
+  );
+}
+
+function createDefaultFrameLayerMap(layers: PixelLayer[]): FrameLayerMap {
+  return {
+    [INITIAL_TIMELINE_FRAMES[0].id]: cloneLayers(layers),
+  };
 }
 
 function sanitizeLayerId(value: unknown, fallback: string, usedIds: Set<string>) {
@@ -519,6 +704,49 @@ function sanitizeLayerName(value: unknown, index: number) {
   return candidate ? candidate.slice(0, 32) : "Layer " + (index + 1);
 }
 
+function sanitizeFrameLabel(value: unknown, index: number) {
+  const candidate = typeof value === "string" ? value.trim() : "";
+  return candidate ? candidate.slice(0, 24) : "Frame " + (index + 1);
+}
+
+function sanitizeFrameDuration(value: unknown) {
+  return Number.isFinite(Number(value)) ? Math.round(clampNumber(Number(value), 20, 2000)) : 100;
+}
+
+function sanitizeTimelineFrames(value: unknown) {
+  if (!Array.isArray(value)) {
+    return null;
+  }
+
+  const usedIds = new Set<string>();
+  const frames: TimelineFrame[] = [];
+
+  value.forEach((item, index) => {
+    if (!item || typeof item !== "object") {
+      return;
+    }
+
+    const candidate = item as { id?: unknown; label?: unknown; durationMs?: unknown };
+    frames.push({
+      id: sanitizeLayerId(candidate.id, "frame-" + (index + 1), usedIds),
+      label: sanitizeFrameLabel(candidate.label, index),
+      durationMs: sanitizeFrameDuration(candidate.durationMs),
+    });
+  });
+
+  return frames.length > 0 ? frames : null;
+}
+
+function sanitizeLayerOpacity(value: unknown) {
+  return Number.isFinite(Number(value)) ? clampNumber(Number(value), 0, 100) : DEFAULT_LAYER_OPACITY;
+}
+
+function sanitizeLayerBlendMode(value: unknown): LayerBlendMode {
+  return LAYER_BLEND_MODE_OPTIONS.some((option) => option.id === value)
+    ? (value as LayerBlendMode)
+    : DEFAULT_LAYER_BLEND_MODE;
+}
+
 function sanitizeLayers(value: unknown, canvasSize: CanvasSize, legacyWhiteAsTransparent = false) {
   if (!Array.isArray(value)) {
     return null;
@@ -532,7 +760,14 @@ function sanitizeLayers(value: unknown, canvasSize: CanvasSize, legacyWhiteAsTra
       return;
     }
 
-    const candidate = item as { id?: unknown; name?: unknown; visible?: unknown; pixels?: unknown };
+    const candidate = item as {
+      id?: unknown;
+      name?: unknown;
+      visible?: unknown;
+      opacity?: unknown;
+      blendMode?: unknown;
+      pixels?: unknown;
+    };
     const pixels = sanitizePixelArray(candidate.pixels, canvasSize, legacyWhiteAsTransparent);
 
     if (!pixels) {
@@ -543,6 +778,8 @@ function sanitizeLayers(value: unknown, canvasSize: CanvasSize, legacyWhiteAsTra
       id: sanitizeLayerId(candidate.id, "layer-" + (index + 1), usedIds),
       name: sanitizeLayerName(candidate.name, index),
       visible: candidate.visible !== false,
+      opacity: sanitizeLayerOpacity(candidate.opacity),
+      blendMode: sanitizeLayerBlendMode(candidate.blendMode),
       pixels,
     });
   });
@@ -554,15 +791,49 @@ function getActiveLayer(layers: PixelLayer[], activeLayerId: string) {
   return layers.find((layer) => layer.id === activeLayerId) ?? layers[0];
 }
 
-function normalizeRoomState(canvasSize: CanvasSize, layers: PixelLayer[] | null, activeLayerId?: unknown): StoredRoomState {
-  const normalizedLayers = layers && layers.length > 0 ? layers : createDefaultLayers(canvasSize);
+function normalizeFrameLayerMap(
+  value: unknown,
+  frames: TimelineFrame[],
+  canvasSize: CanvasSize,
+  fallbackLayers: PixelLayer[],
+) {
+  const source = value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+  const frameLayersById: FrameLayerMap = {};
+
+  frames.forEach((frame) => {
+    const layers = sanitizeLayers(source[frame.id], canvasSize);
+    frameLayersById[frame.id] = cloneLayers(layers ?? fallbackLayers);
+  });
+
+  return frameLayersById;
+}
+
+function normalizeRoomState(
+  canvasSize: CanvasSize,
+  layers: PixelLayer[] | null,
+  activeLayerId?: unknown,
+  framesValue?: unknown,
+  activeFrameIdValue?: unknown,
+  frameLayersValue?: unknown,
+): StoredRoomState {
+  const normalizedBaseLayers = cloneLayers(layers && layers.length > 0 ? layers : createDefaultLayers(canvasSize));
+  const frames = sanitizeTimelineFrames(framesValue) ?? cloneTimelineFrames(INITIAL_TIMELINE_FRAMES);
+  const candidateActiveFrameId = typeof activeFrameIdValue === "string" ? activeFrameIdValue : "";
+  const activeFrame = frames.find((frame) => frame.id === candidateActiveFrameId) ?? frames[0];
+  const frameLayersById = normalizeFrameLayerMap(frameLayersValue, frames, canvasSize, normalizedBaseLayers);
+  const activeLayers = cloneLayers(frameLayersById[activeFrame.id] ?? normalizedBaseLayers);
   const candidateActiveLayerId = typeof activeLayerId === "string" ? activeLayerId : "";
-  const active = normalizedLayers.find((layer) => layer.id === candidateActiveLayerId) ?? normalizedLayers[0];
+  const active = activeLayers.find((layer) => layer.id === candidateActiveLayerId) ?? activeLayers[0];
+
+  frameLayersById[activeFrame.id] = cloneLayers(activeLayers);
 
   return {
     canvasSize,
-    layers: normalizedLayers,
+    layers: activeLayers,
     activeLayerId: active.id,
+    frames,
+    activeFrameId: activeFrame.id,
+    frameLayersById,
   };
 }
 
@@ -578,16 +849,33 @@ function serializePixels(pixels: PixelColor[]) {
   return projectPixels;
 }
 
-function compositePixelAt(layers: PixelLayer[], index: number) {
+function compositePixelAt(
+  layers: PixelLayer[],
+  index: number,
+  override?: { layerId: string; color?: PixelColor; pixels?: Map<number, PixelColor> },
+) {
   let color: PixelColor = EMPTY_PIXEL;
 
-  [...layers].reverse().forEach((layer) => {
+  for (let layerIndex = layers.length - 1; layerIndex >= 0; layerIndex -= 1) {
+    const layer = layers[layerIndex];
+
     if (!layer.visible) {
-      return;
+      continue;
     }
 
-    color = blendSourceOver(color, layer.pixels[index] ?? EMPTY_PIXEL);
-  });
+    let layerPixel = layer.pixels[index] ?? EMPTY_PIXEL;
+
+    if (override && layer.id === override.layerId) {
+      if (override.pixels?.has(index)) {
+        layerPixel = override.pixels.get(index) ?? EMPTY_PIXEL;
+      } else if ("color" in override) {
+        layerPixel = override.color ?? EMPTY_PIXEL;
+      }
+    }
+
+    const source = scalePixelAlpha(layerPixel, layer.opacity);
+    color = blendWithMode(color, source, layer.blendMode);
+  }
 
   return color;
 }
@@ -689,12 +977,27 @@ function readStoredRoomState(roomId: string): StoredRoomState {
     }
 
     if (parsed && typeof parsed === "object") {
-      const candidate = parsed as { activeLayerId?: unknown; canvasSize?: unknown; layers?: unknown; pixels?: unknown };
+      const candidate = parsed as {
+        activeLayerId?: unknown;
+        activeFrameId?: unknown;
+        canvasSize?: unknown;
+        frameLayersById?: unknown;
+        frames?: unknown;
+        layers?: unknown;
+        pixels?: unknown;
+      };
       const canvasSize = safeCanvasSize(candidate.canvasSize);
       const layers = sanitizeLayers(candidate.layers, canvasSize);
 
       if (layers) {
-        return normalizeRoomState(canvasSize, layers, candidate.activeLayerId);
+        return normalizeRoomState(
+          canvasSize,
+          layers,
+          candidate.activeLayerId,
+          candidate.frames,
+          candidate.activeFrameId,
+          candidate.frameLayersById,
+        );
       }
 
       const pixels = sanitizePixelArray(candidate.pixels, canvasSize);
@@ -880,6 +1183,29 @@ function getLinePoints(start: Point, end: Point, canvasSize: CanvasSize) {
   return uniquePoints(points, canvasSize);
 }
 
+function getShapeDragBounds(start: Point, end: Point, constrainProportions: boolean, fromCenter: boolean) {
+  let deltaX = end.x - start.x;
+  let deltaY = end.y - start.y;
+
+  if (constrainProportions) {
+    const size = Math.max(Math.abs(deltaX), Math.abs(deltaY));
+    deltaX = deltaX < 0 ? -size : size;
+    deltaY = deltaY < 0 ? -size : size;
+  }
+
+  if (fromCenter) {
+    return {
+      start: { x: start.x - deltaX, y: start.y - deltaY },
+      end: { x: start.x + deltaX, y: start.y + deltaY },
+    };
+  }
+
+  return {
+    start,
+    end: { x: start.x + deltaX, y: start.y + deltaY },
+  };
+}
+
 function getRectanglePoints(start: Point, end: Point, canvasSize: CanvasSize, filled = false) {
   const xMin = Math.min(start.x, end.x);
   const xMax = Math.max(start.x, end.x);
@@ -908,26 +1234,35 @@ function getRectanglePoints(start: Point, end: Point, canvasSize: CanvasSize, fi
   return uniquePoints(points, canvasSize);
 }
 
-function getCirclePoints(start: Point, end: Point, canvasSize: CanvasSize, filled = false) {
-  const width = Math.abs(end.x - start.x);
-  const height = Math.abs(end.y - start.y);
-  const size = Math.max(width, height);
-  const endX = start.x + Math.sign(end.x - start.x || 1) * size;
-  const endY = start.y + Math.sign(end.y - start.y || 1) * size;
-  const xMin = Math.min(start.x, endX);
-  const xMax = Math.max(start.x, endX);
-  const yMin = Math.min(start.y, endY);
-  const yMax = Math.max(start.y, endY);
-  const centerX = (xMin + xMax) / 2;
-  const centerY = (yMin + yMax) / 2;
-  const radius = Math.max(size / 2, 0.5);
+function getEllipsePoints(start: Point, end: Point, canvasSize: CanvasSize, filled = false) {
+  const xMin = Math.min(start.x, end.x);
+  const xMax = Math.max(start.x, end.x);
+  const yMin = Math.min(start.y, end.y);
+  const yMax = Math.max(start.y, end.y);
+  const radiusX = Math.max((xMax - xMin + 1) / 2, 0.5);
+  const radiusY = Math.max((yMax - yMin + 1) / 2, 0.5);
+  const centerX = xMin + radiusX - 0.5;
+  const centerY = yMin + radiusY - 0.5;
   const points: Point[] = [];
+  const isInsideEllipse = (x: number, y: number) => {
+    const normalizedX = (x - centerX) / radiusX;
+    const normalizedY = (y - centerY) / radiusY;
+    return normalizedX * normalizedX + normalizedY * normalizedY <= 1;
+  };
 
   for (let y = yMin; y <= yMax; y += 1) {
     for (let x = xMin; x <= xMax; x += 1) {
-      const distance = Math.hypot(x - centerX, y - centerY);
+      if (!isInsideEllipse(x, y)) {
+        continue;
+      }
 
-      if (filled ? distance <= radius + 0.35 : Math.abs(distance - radius) <= 0.62) {
+      if (
+        filled ||
+        !isInsideEllipse(x - 1, y) ||
+        !isInsideEllipse(x + 1, y) ||
+        !isInsideEllipse(x, y - 1) ||
+        !isInsideEllipse(x, y + 1)
+      ) {
         points.push({ x, y });
       }
     }
@@ -943,19 +1278,22 @@ function getShapePoints(
   canvasSize: CanvasSize,
   brushSize = 1,
   filledShape = false,
+  constrainProportions = false,
+  fromCenter = false,
 ) {
-  let points: Point[] = [end];
+  const shapeBounds = isShapeTool(tool) ? getShapeDragBounds(start, end, constrainProportions, fromCenter) : { start, end };
+  let points: Point[] = [shapeBounds.end];
 
   if (tool === "line") {
     points = getLinePoints(start, end, canvasSize);
   }
 
   if (tool === "rectangle") {
-    points = getRectanglePoints(start, end, canvasSize, filledShape);
+    points = getRectanglePoints(shapeBounds.start, shapeBounds.end, canvasSize, filledShape);
   }
 
   if (tool === "circle") {
-    points = getCirclePoints(start, end, canvasSize, filledShape);
+    points = getEllipsePoints(shapeBounds.start, shapeBounds.end, canvasSize, filledShape);
   }
 
   if (filledShape && isShapeTool(tool)) {
@@ -1431,6 +1769,8 @@ function drawSelectionMovePreview(
   moveState: SelectionMoveState,
   canvasSize: CanvasSize,
   cell: number,
+  layers: PixelLayer[],
+  layerId: string,
 ) {
   const offset = moveState.offset;
 
@@ -1438,61 +1778,87 @@ function drawSelectionMovePreview(
     return;
   }
 
-  context.save();
+  const overridePixels = new Map<number, PixelColor>();
+  const affectedIndices = new Set<number>();
+
   moveState.sourceIndices.forEach((index) => {
-    const point = pointFromIndex(index, canvasSize);
-    drawTransparencyCellBackground(context, point, cell);
+    overridePixels.set(index, EMPTY_PIXEL);
+    affectedIndices.add(index);
   });
 
   moveState.sourcePixels.forEach((pixel) => {
     const x = pixel.x + offset.x;
     const y = pixel.y + offset.y;
 
-    if (!pixel.color || !isInsideBoard(canvasSize, x, y)) {
+    if (!isInsideBoard(canvasSize, x, y)) {
       return;
     }
 
-    drawTransparencyCellBackground(context, { x, y }, cell);
-    context.fillStyle = pixel.color;
-    context.fillRect(x * cell, y * cell, cell, cell);
+    const index = toIndex(canvasSize, x, y);
+    overridePixels.set(index, pixel.color);
+    affectedIndices.add(index);
+  });
+
+  context.save();
+  affectedIndices.forEach((index) => {
+    const point = pointFromIndex(index, canvasSize);
+    const color = compositePixelAt(layers, index, { layerId, pixels: overridePixels });
+
+    drawTransparencyCellBackground(context, point, cell);
+
+    if (color) {
+      context.fillStyle = color;
+      context.fillRect(point.x * cell, point.y * cell, cell, cell);
+    }
   });
   context.restore();
 }
-function createProjectFile(canvasSize: CanvasSize, layers: PixelLayer[], activeLayerId: string): ProjectFile {
+function serializeProjectLayer(layer: PixelLayer): ProjectLayerFile {
+  return {
+    id: layer.id,
+    name: layer.name,
+    visible: layer.visible,
+    opacity: layer.opacity,
+    blendMode: layer.blendMode,
+    pixels: serializePixels(layer.pixels),
+  };
+}
+
+function createProjectFile(
+  canvasSize: CanvasSize,
+  layers: PixelLayer[],
+  activeLayerId: string,
+  frames = cloneTimelineFrames(INITIAL_TIMELINE_FRAMES),
+  frameLayersById: FrameLayerMap = createDefaultFrameLayerMap(layers),
+  activeFrameId = frames[0]?.id ?? INITIAL_TIMELINE_FRAMES[0].id,
+): ProjectFile {
+  const frameLayerMap = {
+    ...cloneFrameLayerMap(frameLayersById),
+    [activeFrameId]: cloneLayers(layers),
+  };
+
   return {
     version: PROJECT_FILE_VERSION,
     canvasSize,
     activeLayerId,
-    layers: layers.map((layer) => ({
-      id: layer.id,
-      name: layer.name,
-      visible: layer.visible,
-      pixels: serializePixels(layer.pixels),
+    activeFrameId,
+    layers: layers.map(serializeProjectLayer),
+    frames: frames.map((frame) => ({
+      ...frame,
+      layers: (frameLayerMap[frame.id] ?? layers).map(serializeProjectLayer),
     })),
   };
 }
 
-function parseProjectFile(value: unknown): StoredRoomState | null {
-  if (!value || typeof value !== "object") {
-    return null;
-  }
-
-  const candidate = value as { version?: unknown; activeLayerId?: unknown; canvasSize?: unknown; layers?: unknown; pixels?: unknown };
-  const canvasSize = safeCanvasSize(candidate.canvasSize);
-
-  if (candidate.version === LEGACY_PROJECT_FILE_VERSION) {
-    const pixels = parsePixelMap(candidate.pixels, canvasSize);
-    return pixels ? normalizeRoomState(canvasSize, createDefaultLayers(canvasSize, pixels)) : null;
-  }
-
-  if (candidate.version !== PROJECT_FILE_VERSION || !Array.isArray(candidate.layers)) {
+function parseProjectLayers(value: unknown, canvasSize: CanvasSize) {
+  if (!Array.isArray(value)) {
     return null;
   }
 
   const layers: PixelLayer[] = [];
   const usedIds = new Set<string>();
 
-  for (const [index, item] of candidate.layers.entries()) {
+  for (const [index, item] of value.entries()) {
     if (!item || typeof item !== "object") {
       return null;
     }
@@ -1508,8 +1874,90 @@ function parseProjectFile(value: unknown): StoredRoomState | null {
       id: sanitizeLayerId(layer.id, "layer-" + (index + 1), usedIds),
       name: sanitizeLayerName(layer.name, index),
       visible: layer.visible !== false,
+      opacity: sanitizeLayerOpacity(layer.opacity),
+      blendMode: sanitizeLayerBlendMode(layer.blendMode),
       pixels,
     });
+  }
+
+  return layers.length > 0 ? layers : null;
+}
+
+function parseProjectFrames(value: unknown, canvasSize: CanvasSize) {
+  if (!Array.isArray(value)) {
+    return null;
+  }
+
+  const usedIds = new Set<string>();
+  const frames: TimelineFrame[] = [];
+  const frameLayersById: FrameLayerMap = {};
+
+  for (const [index, item] of value.entries()) {
+    if (!item || typeof item !== "object") {
+      return null;
+    }
+
+    const candidate = item as ProjectFrameFile;
+    const layers = parseProjectLayers(candidate.layers, canvasSize);
+
+    if (!layers) {
+      return null;
+    }
+
+    const id = sanitizeLayerId(candidate.id, "frame-" + (index + 1), usedIds);
+    frames.push({
+      id,
+      label: sanitizeFrameLabel(candidate.label, index),
+      durationMs: sanitizeFrameDuration(candidate.durationMs),
+    });
+    frameLayersById[id] = layers;
+  }
+
+  return frames.length > 0 ? { frames, frameLayersById } : null;
+}
+
+function parseProjectFile(value: unknown): StoredRoomState | null {
+  if (!value || typeof value !== "object") {
+    return null;
+  }
+
+  const candidate = value as {
+    version?: unknown;
+    activeLayerId?: unknown;
+    activeFrameId?: unknown;
+    canvasSize?: unknown;
+    frames?: unknown;
+    layers?: unknown;
+    pixels?: unknown;
+  };
+  const canvasSize = safeCanvasSize(candidate.canvasSize);
+
+  if (candidate.version === LEGACY_PROJECT_FILE_VERSION) {
+    const pixels = parsePixelMap(candidate.pixels, canvasSize);
+    return pixels ? normalizeRoomState(canvasSize, createDefaultLayers(canvasSize, pixels)) : null;
+  }
+
+  if (candidate.version !== PROJECT_FILE_VERSION) {
+    return null;
+  }
+
+  const layers = parseProjectLayers(candidate.layers, canvasSize);
+
+  if (!layers) {
+    return null;
+  }
+
+  const projectFrames = parseProjectFrames(candidate.frames, canvasSize);
+
+  if (projectFrames) {
+    return normalizeRoomState(
+      canvasSize,
+      layers,
+      candidate.activeLayerId,
+      projectFrames.frames,
+      candidate.activeFrameId,
+      projectFrames.frameLayersById,
+    );
   }
 
   return normalizeRoomState(canvasSize, layers, candidate.activeLayerId);
@@ -1534,6 +1982,9 @@ export default function PixelStudio() {
   const [newRoomCanvasSize, setNewRoomCanvasSize] = useState<CanvasSize>(DEFAULT_CANVAS_SIZE);
   const [layers, setLayers] = useState<PixelLayer[]>(initialRoomState.layers);
   const [activeLayerId, setActiveLayerId] = useState(initialRoomState.activeLayerId);
+  const [leftPanelView, setLeftPanelView] = useState<"room" | "users">("room");
+  const [editingLayerId, setEditingLayerId] = useState<string | null>(null);
+  const [editingLayerName, setEditingLayerName] = useState("");
   const [userName, setUserName] = useState(() => readInitialUserName(clientId));
   const [activeTool, setActiveTool] = useState<ToolMode>("pencil");
   const [openToolGroupId, setOpenToolGroupId] = useState<string | null>(null);
@@ -1541,6 +1992,7 @@ export default function PixelStudio() {
   const [toneStrength, setToneStrength] = useState(16);
   const [toneHueShift, setToneHueShift] = useState(55);
   const [brushSize, setBrushSize] = useState(readStoredBrushSize);
+  const [isAlphaLocked, setIsAlphaLocked] = useState(false);
   const [isShapeFilled, setIsShapeFilled] = useState(false);
   const [isPaletteDeleteMode, setIsPaletteDeleteMode] = useState(false);
   const [wandThreshold, setWandThreshold] = useState(0);
@@ -1550,12 +2002,20 @@ export default function PixelStudio() {
   const [polygonLassoPoints, setPolygonLassoPoints] = useState<Point[]>([]);
   const [selectionMoveOffset, setSelectionMoveOffset] = useState<Point | null>(null);
   const [selectionMarchOffset, setSelectionMarchOffset] = useState(0);
+  const [timelineFrames, setTimelineFrames] = useState<TimelineFrame[]>(() => cloneTimelineFrames(initialRoomState.frames));
+  const [activeFrameId, setActiveFrameId] = useState(initialRoomState.activeFrameId);
+  const [frameLayersById, setFrameLayersById] = useState<FrameLayerMap>(() => cloneFrameLayerMap(initialRoomState.frameLayersById));
+  const [frameContextMenu, setFrameContextMenu] = useState<ContextMenuState | null>(null);
+  const [layerContextMenu, setLayerContextMenu] = useState<ContextMenuState | null>(null);
+  const [framePropertyFrameId, setFramePropertyFrameId] = useState<string | null>(null);
+  const [layerPropertyLayerId, setLayerPropertyLayerId] = useState<string | null>(null);
   const [selectedColor, setSelectedColor] = useState<PixelColor>(PALETTE[0]);
   const [newPaletteColor, setNewPaletteColor] = useState<string>(PALETTE[0]);
   const [palette, setPalette] = useState<string[]>(readStoredPalette);
   const [previewCells, setPreviewCells] = useState<Point[]>([]);
   const [hoverCell, setHoverCell] = useState<Point | null>(null);
   const [isPanning, setIsPanning] = useState(false);
+  const [canvasPanOffset, setCanvasPanOffset] = useState<Point>({ x: 0, y: 0 });
   const [zoom, setZoom] = useState(readStoredZoom);
   const [exportScale, setExportScale] = useState(readStoredExportScale);
   const [, setUndoDepth] = useState(0);
@@ -1565,17 +2025,23 @@ export default function PixelStudio() {
   const [connectionState, setConnectionState] = useState<ConnectionState>(() =>
     hasSupabaseEnv() ? "connecting" : "offline",
   );
-  const [copyLabel, setCopyLabel] = useState("コピー");
+  const [copyLabel, setCopyLabel] = useState("Copy Join URL");
   const [fileStatus, setFileStatus] = useState("");
 
   const canvasViewportRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const toolMenuRef = useRef<HTMLDivElement | null>(null);
+  const layerNameInputRef = useRef<HTMLInputElement | null>(null);
+  const skipLayerRenameCommitRef = useRef(false);
   const channelRef = useRef<RealtimeChannel | null>(null);
   const canvasSizeRef = useRef(canvasSize);
   const layersRef = useRef(layers);
   const activeLayerIdRef = useRef(activeLayerId);
+  const activeFrameIdRef = useRef(activeFrameId);
+  const timelineFramesRef = useRef(timelineFrames);
+  const frameLayersRef = useRef(frameLayersById);
   const pixelsRef = useRef(getActiveLayer(initialRoomState.layers, initialRoomState.activeLayerId).pixels);
   const paletteRef = useRef(palette);
   const userNameRef = useRef(userName);
@@ -1583,6 +2049,7 @@ export default function PixelStudio() {
   const redoHistoryRef = useRef<HistoryOperation[]>([]);
   const strokeChangesRef = useRef<Map<string, HistoryChange>>(new Map());
   const strokeBasePixelsRef = useRef<PixelColor[] | null>(null);
+  const isAlphaLockedRef = useRef(isAlphaLocked);
   const selectionMaskRef = useRef<Set<number>>(new Set());
   const selectionCombineRef = useRef<SelectionCombineMode>("replace");
   const lassoPathRef = useRef<Point[]>([]);
@@ -1597,7 +2064,10 @@ export default function PixelStudio() {
     clientY: number;
     scrollLeft: number;
     scrollTop: number;
+    offsetX: number;
+    offsetY: number;
   } | null>(null);
+  const canvasPanOffsetRef = useRef<Point>({ x: 0, y: 0 });
   const pendingZoomFocusRef = useRef<{
     clientX: number;
     clientY: number;
@@ -1605,15 +2075,21 @@ export default function PixelStudio() {
     ratioY: number;
   } | null>(null);
   const lastCursorSentRef = useRef(0);
+  const hoverCellRef = useRef<Point | null>(null);
+  const pendingHoverCellRef = useRef<Point | null>(null);
+  const pendingHoverRenderRef = useRef<number | null>(null);
+  const pendingLayerRenderRef = useRef<number | null>(null);
+  const roomStorageWriteTimerRef = useRef<number | null>(null);
 
   const userColor = useMemo(() => getUserColor(clientId), [clientId]);
   const displayName = userName.trim() || "Guest " + clientId.slice(0, 4);
   const supabaseReady = hasSupabaseEnv();
-  const selectedColorLabel = selectedColor ?? "透明";
+  const selectedColorLabel = selectedColor ?? "Transparent";
   const selectedColorAlpha = getColorAlphaPercent(selectedColor);
+  const selectedColorTransparency = 100 - selectedColorAlpha;
   const editablePaletteColor = normalizeHexColor(newPaletteColor) ?? selectedColor ?? PALETTE[0];
   const editablePaletteAlpha = getColorAlphaPercent(editablePaletteColor);
-  const toneModeLabel = toneMode === "shadow" ? "影" : "光";
+  const toneModeLabel = toneMode === "shadow" ? "Shadow" : "Light";
   const hasSelection = selectionIndices.length > 0;
   const selectionCount = selectionIndices.length;
   const toneBaseColor = selectedColor ?? PALETTE[0];
@@ -1624,9 +2100,18 @@ export default function PixelStudio() {
   );
   const visiblePeers = supabaseReady ? (peers.length > 0 ? peers : [localPeer]) : [localPeer];
   const activeLayer = useMemo(() => getActiveLayer(layers, activeLayerId), [activeLayerId, layers]);
+  const propertyLayer = layerPropertyLayerId ? layers.find((layer) => layer.id === layerPropertyLayerId) : null;
+  const propertyLayerTransparency = propertyLayer ? DEFAULT_LAYER_OPACITY - propertyLayer.opacity : 0;
+  const propertyFrame = framePropertyFrameId
+    ? timelineFrames.find((frame) => frame.id === framePropertyFrameId) ?? null
+    : null;
+  const timelineGridTemplateColumns =
+    TIMELINE_LAYER_COLUMN_WIDTH + "px " + timelineFrames.map(() => TIMELINE_FRAME_COLUMN_WIDTH + "px").join(" ");
+  const frameCountLabel = timelineFrames.length + (timelineFrames.length === 1 ? " frame" : " frames");
   const pixels = activeLayer.pixels;
   const displayCanvasSize = CANVAS_RENDER_SIZE * zoom;
   const zoomPercent = Math.round(zoom * 100);
+  const canvasPanTransform = "translate(" + canvasPanOffset.x + "px, " + canvasPanOffset.y + "px)";
 
   const selectTool = useCallback(
     (tool: ToolMode) => {
@@ -1646,6 +2131,16 @@ export default function PixelStudio() {
     },
     [activeTool],
   );
+  const getContextMenuPoint = (event: ReactMouseEvent<HTMLElement>) => ({
+    x: clampNumber(event.clientX, 8, Math.max(8, window.innerWidth - CONTEXT_MENU_WIDTH - 8)),
+    y: clampNumber(event.clientY, 8, Math.max(8, window.innerHeight - CONTEXT_MENU_HEIGHT - 8)),
+  });
+
+  const closeFloatingMenus = useCallback(() => {
+    setFrameContextMenu(null);
+    setLayerContextMenu(null);
+  }, []);
+
   const selectToolGroup = useCallback(
     (groupId: string, tools: ToolMode[]) => {
       if (tools.length === 1) {
@@ -1659,7 +2154,7 @@ export default function PixelStudio() {
   );
 
   useEffect(() => {
-    if (!openToolGroupId) {
+    if (!openToolGroupId && !frameContextMenu && !layerContextMenu && !framePropertyFrameId && !layerPropertyLayerId) {
       return;
     }
 
@@ -1669,11 +2164,15 @@ export default function PixelStudio() {
       }
 
       setOpenToolGroupId(null);
+      closeFloatingMenus();
     };
 
     const handleDocumentKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         setOpenToolGroupId(null);
+        closeFloatingMenus();
+        setFramePropertyFrameId(null);
+        setLayerPropertyLayerId(null);
       }
     };
 
@@ -1684,7 +2183,7 @@ export default function PixelStudio() {
       document.removeEventListener("pointerdown", handleDocumentPointerDown);
       document.removeEventListener("keydown", handleDocumentKeyDown);
     };
-  }, [openToolGroupId]);
+  }, [closeFloatingMenus, frameContextMenu, framePropertyFrameId, layerContextMenu, layerPropertyLayerId, openToolGroupId]);
 
   const inviteUrl = useMemo(() => {
     if (typeof window === "undefined") {
@@ -1697,25 +2196,6 @@ export default function PixelStudio() {
   }, [activeRoomId]);
 
 
-  const connectionText = useMemo(() => {
-    if (!supabaseReady) {
-      return "ローカル";
-    }
-
-    if (connectionState === "online") {
-      return "同期中";
-    }
-
-    if (connectionState === "connecting") {
-      return "接続中";
-    }
-
-    if (connectionState === "error") {
-      return "再接続待ち";
-    }
-
-    return "未接続";
-  }, [connectionState, supabaseReady]);
 
   const replaceSelectionIndices = useCallback((indices: number[]) => {
     const size = canvasSizeRef.current;
@@ -1809,16 +2289,58 @@ export default function PixelStudio() {
     [],
   );
 
-  const replaceLayers = useCallback((nextLayersValue: PixelLayer[], preferredActiveLayerId = activeLayerIdRef.current) => {
-    const nextLayers = nextLayersValue.length > 0 ? nextLayersValue : createDefaultLayers(canvasSizeRef.current);
-    const nextActiveLayer = getActiveLayer(nextLayers, preferredActiveLayerId);
+  const flushLayerState = useCallback(() => {
+    if (pendingLayerRenderRef.current !== null) {
+      window.cancelAnimationFrame(pendingLayerRenderRef.current);
+      pendingLayerRenderRef.current = null;
+    }
 
-    layersRef.current = nextLayers;
-    activeLayerIdRef.current = nextActiveLayer.id;
-    pixelsRef.current = nextActiveLayer.pixels;
-    setLayers(nextLayers);
-    setActiveLayerId(nextActiveLayer.id);
+    setLayers(layersRef.current);
+    setActiveLayerId(activeLayerIdRef.current);
+    setFrameLayersById(frameLayersRef.current);
   }, []);
+
+  const scheduleLayerState = useCallback(
+    (deferRender = false) => {
+      if (!deferRender) {
+        flushLayerState();
+        return;
+      }
+
+      if (pendingLayerRenderRef.current !== null) {
+        return;
+      }
+
+      pendingLayerRenderRef.current = window.requestAnimationFrame(() => {
+        pendingLayerRenderRef.current = null;
+        setLayers(layersRef.current);
+        setActiveLayerId(activeLayerIdRef.current);
+        setFrameLayersById(frameLayersRef.current);
+      });
+    },
+    [flushLayerState],
+  );
+
+  const replaceLayers = useCallback(
+    (nextLayersValue: PixelLayer[], preferredActiveLayerId = activeLayerIdRef.current, options: LayerUpdateOptions = {}) => {
+      const nextLayers = cloneLayers(nextLayersValue.length > 0 ? nextLayersValue : createDefaultLayers(canvasSizeRef.current));
+      const nextActiveLayer = getActiveLayer(nextLayers, preferredActiveLayerId);
+
+      layersRef.current = nextLayers;
+      activeLayerIdRef.current = nextActiveLayer.id;
+      pixelsRef.current = nextActiveLayer.pixels;
+
+      if (options.syncFrame !== false) {
+        frameLayersRef.current = {
+          ...frameLayersRef.current,
+          [activeFrameIdRef.current]: cloneLayers(nextLayers),
+        };
+      }
+
+      scheduleLayerState(options.deferRender === true);
+    },
+    [scheduleLayerState],
+  );
 
   const selectLayer = useCallback((layerId: string) => {
     const layer = layersRef.current.find((item) => item.id === layerId);
@@ -1832,29 +2354,80 @@ export default function PixelStudio() {
     setActiveLayerId(layer.id);
   }, []);
 
+  const beginRenameLayer = useCallback(
+    (layerId: string) => {
+      const layer = layersRef.current.find((item) => item.id === layerId);
+
+      if (!layer) {
+        return;
+      }
+
+      skipLayerRenameCommitRef.current = false;
+      selectLayer(layer.id);
+      setEditingLayerId(layer.id);
+      setEditingLayerName(layer.name);
+    },
+    [selectLayer],
+  );
+
+  const cancelLayerRename = useCallback(() => {
+    skipLayerRenameCommitRef.current = true;
+    setEditingLayerId(null);
+    setEditingLayerName("");
+  }, []);
+
+  useEffect(() => {
+    if (!editingLayerId) {
+      return;
+    }
+
+    layerNameInputRef.current?.focus();
+    layerNameInputRef.current?.select();
+  }, [editingLayerId]);
+
+
   const replacePixels = useCallback(
-    (nextPixels: PixelColor[]) => {
+    (nextPixels: PixelColor[], options: LayerUpdateOptions = {}) => {
       const layerId = activeLayerIdRef.current;
       const nextLayers = layersRef.current.map((layer) =>
         layer.id === layerId ? { ...layer, pixels: nextPixels } : layer,
       );
-      replaceLayers(nextLayers, layerId);
+      replaceLayers(nextLayers, layerId, options);
     },
     [replaceLayers],
   );
 
   const replaceRoomState = useCallback(
-    (nextCanvasSize: CanvasSize, nextLayers: PixelLayer[], nextActiveLayerId?: string) => {
-      const nextState = normalizeRoomState(nextCanvasSize, nextLayers, nextActiveLayerId);
+    (
+      nextCanvasSize: CanvasSize,
+      nextLayers: PixelLayer[],
+      nextActiveLayerId?: string,
+      nextFrames?: TimelineFrame[],
+      nextActiveFrameId?: string,
+      nextFrameLayersById?: FrameLayerMap,
+    ) => {
+      const nextState = normalizeRoomState(
+        nextCanvasSize,
+        nextLayers,
+        nextActiveLayerId,
+        nextFrames,
+        nextActiveFrameId,
+        nextFrameLayersById,
+      );
       const active = getActiveLayer(nextState.layers, nextState.activeLayerId);
 
       canvasSizeRef.current = nextState.canvasSize;
       layersRef.current = nextState.layers;
       activeLayerIdRef.current = active.id;
+      activeFrameIdRef.current = nextState.activeFrameId;
+      frameLayersRef.current = cloneFrameLayerMap(nextState.frameLayersById);
       pixelsRef.current = active.pixels;
       setCanvasSize(nextState.canvasSize);
       setLayers(nextState.layers);
       setActiveLayerId(active.id);
+      setTimelineFrames(cloneTimelineFrames(nextState.frames));
+      setActiveFrameId(nextState.activeFrameId);
+      setFrameLayersById(cloneFrameLayerMap(nextState.frameLayersById));
       replaceSelectionIndices([]);
       setSelectionPreviewIndices([]);
       setPolygonLassoPoints([]);
@@ -1884,10 +2457,46 @@ export default function PixelStudio() {
         layers: nextLayers,
         clientId,
         operation,
+        frameId: activeFrameIdRef.current,
         at: Date.now(),
       } satisfies LayersPayload);
     },
     [clientId, sendRealtime],
+  );
+
+  const commitLayerRename = useCallback(
+    (layerId = editingLayerId) => {
+      if (!layerId) {
+        return;
+      }
+
+      if (skipLayerRenameCommitRef.current) {
+        skipLayerRenameCommitRef.current = false;
+        return;
+      }
+
+      const current = layersRef.current;
+      const index = current.findIndex((layer) => layer.id === layerId);
+
+      if (index === -1) {
+        cancelLayerRename();
+        return;
+      }
+
+      const currentLayer = current[index];
+      const nextName = editingLayerName.trim().slice(0, 32) || currentLayer.name;
+
+      if (nextName === currentLayer.name) {
+        cancelLayerRename();
+        return;
+      }
+
+      const nextLayers = current.map((layer) => (layer.id === layerId ? { ...layer, name: nextName } : layer));
+      replaceLayers(nextLayers, activeLayerIdRef.current);
+      broadcastLayers(nextLayers, "rename-layer");
+      cancelLayerRename();
+    },
+    [broadcastLayers, cancelLayerRename, editingLayerId, editingLayerName, replaceLayers],
   );
 
   const applyRemoteLayers = useCallback(
@@ -1905,7 +2514,20 @@ export default function PixelStudio() {
         return;
       }
 
-      replaceLayers(nextLayers, activeLayerIdRef.current);
+      const targetFrameId = typeof payload.frameId === "string" && frameLayersRef.current[payload.frameId]
+        ? payload.frameId
+        : activeFrameIdRef.current;
+
+      if (targetFrameId === activeFrameIdRef.current) {
+        replaceLayers(nextLayers, activeLayerIdRef.current);
+      } else {
+        const nextFrameLayersById = {
+          ...frameLayersRef.current,
+          [targetFrameId]: cloneLayers(nextLayers),
+        };
+        frameLayersRef.current = nextFrameLayersById;
+        setFrameLayersById(nextFrameLayersById);
+      }
 
       if (payload.operation === "delete-layer") {
         resetHistory();
@@ -1928,10 +2550,14 @@ export default function PixelStudio() {
   }, []);
 
   const applyRemoteChanges = useCallback(
-    (changes: PixelChange[]) => {
+    (changes: PixelChange[], frameId = activeFrameIdRef.current) => {
       const size = canvasSizeRef.current;
-      const fallbackLayerId = layersRef.current[0]?.id ?? "layer-1";
-      let nextLayers = layersRef.current.map((layer) => ({ ...layer, pixels: [...layer.pixels] }));
+      const targetFrameId = frameLayersRef.current[frameId] ? frameId : activeFrameIdRef.current;
+      const baseLayers = targetFrameId === activeFrameIdRef.current
+        ? layersRef.current
+        : frameLayersRef.current[targetFrameId] ?? layersRef.current;
+      const fallbackLayerId = baseLayers[0]?.id ?? "layer-1";
+      let nextLayers = cloneLayers(baseLayers);
       let hasChanges = false;
 
       const getWritableLayer = (layerId: string) => {
@@ -1964,18 +2590,75 @@ export default function PixelStudio() {
         hasChanges = true;
       });
 
-      if (hasChanges) {
-        replaceLayers(nextLayers, activeLayerIdRef.current);
+      if (!hasChanges) {
+        return;
       }
+
+      if (targetFrameId === activeFrameIdRef.current) {
+        replaceLayers(nextLayers, activeLayerIdRef.current);
+        return;
+      }
+
+      const nextFrameLayersById = {
+        ...frameLayersRef.current,
+        [targetFrameId]: cloneLayers(nextLayers),
+      };
+      frameLayersRef.current = nextFrameLayersById;
+      setFrameLayersById(nextFrameLayersById);
     },
     [replaceLayers],
   );
+
+  const beginStrokeDraftPixels = useCallback(() => {
+    const layerId = activeLayerIdRef.current;
+    const draftPixels = [...pixelsRef.current];
+    const nextLayers = layersRef.current.map((layer) =>
+      layer.id === layerId ? { ...layer, pixels: draftPixels } : layer,
+    );
+
+    layersRef.current = nextLayers;
+    pixelsRef.current = draftPixels;
+  }, []);
+
+  const drawBaseCellChanges = useCallback((changes: HistoryChange[]) => {
+    const canvas = canvasRef.current;
+    const context = canvas?.getContext("2d");
+
+    if (!canvas || !context || changes.length === 0) {
+      return;
+    }
+
+    const size = canvasSizeRef.current;
+    const cell = CANVAS_RENDER_SIZE / size;
+    const seen = new Set<number>();
+
+    changes.forEach((change) => {
+      if (!isInsideBoard(size, change.x, change.y)) {
+        return;
+      }
+
+      const index = toIndex(size, change.x, change.y);
+
+      if (seen.has(index)) {
+        return;
+      }
+
+      seen.add(index);
+      drawTransparencyCellBackground(context, change, cell);
+      const color = compositePixelAt(layersRef.current, index);
+
+      if (color) {
+        context.fillStyle = color;
+        context.fillRect(change.x * cell, change.y * cell, cell, cell);
+      }
+    });
+  }, []);
 
   const commitCells = useCallback(
     (
       points: Point[],
       color: PixelColor,
-      options: { recordHistory?: boolean; broadcast?: boolean; operation?: string; blend?: boolean; respectSelection?: boolean } = {},
+      options: CellCommitOptions = {},
     ) => {
       const size = canvasSizeRef.current;
       const normalizedColor = color === null ? EMPTY_PIXEL : normalizeHexColor(color ?? "");
@@ -1986,7 +2669,8 @@ export default function PixelStudio() {
 
       const layerId = activeLayerIdRef.current;
       const strokeBasePixels = options.recordHistory === false ? strokeBasePixelsRef.current : null;
-      const next = [...pixelsRef.current];
+      const isFastStroke = options.deferRender === true && options.recordHistory === false && strokeBasePixels !== null;
+      const next = isFastStroke ? pixelsRef.current : [...pixelsRef.current];
       const changes: HistoryChange[] = [];
       const batchChanges: PixelChange[] = [];
       const seen = new Set<number>();
@@ -2003,6 +2687,11 @@ export default function PixelStudio() {
         }
 
         const before = strokeBasePixels ? strokeBasePixels[index] : next[index];
+
+        if (isAlphaLockedRef.current && supportsLockAlpha(activeTool) && !before) {
+          return;
+        }
+
         const after = options.blend && normalizedColor ? blendSourceOver(before, normalizedColor) : normalizedColor;
 
         if (seen.has(index) || next[index] === after) {
@@ -2025,7 +2714,12 @@ export default function PixelStudio() {
         return [];
       }
 
-      replacePixels(next);
+      if (isFastStroke) {
+        drawBaseCellChanges(changes);
+        return changes;
+      }
+
+      replacePixels(next, { deferRender: options.deferRender === true });
 
       if (options.recordHistory !== false) {
         pushHistory(changes);
@@ -2037,25 +2731,27 @@ export default function PixelStudio() {
           clientId,
           userName: displayName,
           operation: options.operation ?? activeTool,
+          frameId: activeFrameIdRef.current,
           at: Date.now(),
         } satisfies BatchPayload);
       }
 
       return changes;
     },
-    [activeTool, clientId, displayName, pushHistory, replacePixels, sendRealtime],
+    [activeTool, clientId, displayName, drawBaseCellChanges, pushHistory, replacePixels, sendRealtime],
   );
 
   const commitTransformedCells = useCallback(
     (
       points: Point[],
       transform: (currentColor: PixelColor, point: Point) => PixelColor,
-      options: { recordHistory?: boolean; broadcast?: boolean; operation?: string; blend?: boolean; respectSelection?: boolean } = {},
+      options: CellCommitOptions = {},
     ) => {
       const size = canvasSizeRef.current;
       const layerId = activeLayerIdRef.current;
       const strokeBasePixels = options.recordHistory === false ? strokeBasePixelsRef.current : null;
-      const next = [...pixelsRef.current];
+      const isFastStroke = options.deferRender === true && options.recordHistory === false && strokeBasePixels !== null;
+      const next = isFastStroke ? pixelsRef.current : [...pixelsRef.current];
       const changes: HistoryChange[] = [];
       const batchChanges: PixelChange[] = [];
       const seen = new Set<number>();
@@ -2099,7 +2795,12 @@ export default function PixelStudio() {
         return [];
       }
 
-      replacePixels(next);
+      if (isFastStroke) {
+        drawBaseCellChanges(changes);
+        return changes;
+      }
+
+      replacePixels(next, { deferRender: options.deferRender === true });
 
       if (options.recordHistory !== false) {
         pushHistory(changes);
@@ -2111,13 +2812,14 @@ export default function PixelStudio() {
           clientId,
           userName: displayName,
           operation: options.operation ?? "transform",
+          frameId: activeFrameIdRef.current,
           at: Date.now(),
         } satisfies BatchPayload);
       }
 
       return changes;
     },
-    [clientId, displayName, pushHistory, replacePixels, sendRealtime],
+    [clientId, displayName, drawBaseCellChanges, pushHistory, replacePixels, sendRealtime],
   );
 
   const recordStrokeChanges = useCallback((changes: HistoryChange[]) => {
@@ -2156,11 +2858,15 @@ export default function PixelStudio() {
               },
               {
                 recordHistory: false,
+                broadcast: false,
+                deferRender: true,
                 operation: "tone-" + toneMode,
               },
             )
           : commitCells(strokePoints, activeTool === "eraser" ? EMPTY_PIXEL : selectedColor, {
               recordHistory: false,
+              broadcast: false,
+              deferRender: true,
               operation: activeTool,
               blend: activeTool === "pencil",
             });
@@ -2184,13 +2890,30 @@ export default function PixelStudio() {
   const finishPencilStroke = useCallback(() => {
     const changes = [...strokeChangesRef.current.values()];
 
+    if (strokeBasePixelsRef.current) {
+      frameLayersRef.current = {
+        ...frameLayersRef.current,
+        [activeFrameIdRef.current]: cloneLayers(layersRef.current),
+      };
+    }
+
+    flushLayerState();
+
     if (changes.length > 0) {
       pushHistory(changes);
+      sendRealtime("batch", {
+        changes: changes.map((change) => ({ layerId: change.layerId, x: change.x, y: change.y, color: change.after })),
+        clientId,
+        userName: displayName,
+        operation: activeTool === "tone" ? "tone-" + toneMode : activeTool,
+        frameId: activeFrameIdRef.current,
+        at: Date.now(),
+      } satisfies BatchPayload);
     }
 
     strokeChangesRef.current.clear();
     strokeBasePixelsRef.current = null;
-  }, [pushHistory]);
+  }, [activeTool, clientId, displayName, flushLayerState, pushHistory, sendRealtime, toneMode]);
 
   const fillFrom = useCallback(
     (point: Point) => {
@@ -2324,6 +3047,7 @@ export default function PixelStudio() {
       clientId,
       userName: displayName,
       operation: "selection-move",
+      frameId: activeFrameIdRef.current,
       at: Date.now(),
     } satisfies BatchPayload);
   }, [clientId, displayName, pushHistory, replacePixels, replaceSelectionIndices, sendRealtime]);
@@ -2396,6 +3120,7 @@ export default function PixelStudio() {
         clientId,
         userName: displayName,
         operation: "undo",
+        frameId: activeFrameIdRef.current,
         at: Date.now(),
       } satisfies BatchPayload);
     }
@@ -2469,10 +3194,15 @@ export default function PixelStudio() {
         clientId,
         userName: displayName,
         operation: "redo",
+        frameId: activeFrameIdRef.current,
         at: Date.now(),
       } satisfies BatchPayload);
     }
   }, [clientId, displayName, replaceLayers, replaceSelectionIndices, sendRealtime]);
+
+  useEffect(() => {
+    isAlphaLockedRef.current = isAlphaLocked;
+  }, [isAlphaLocked]);
 
   useEffect(() => {
     pixelsRef.current = pixels;
@@ -2482,6 +3212,18 @@ export default function PixelStudio() {
   useEffect(() => {
     layersRef.current = layers;
   }, [layers]);
+
+  useEffect(() => {
+    activeFrameIdRef.current = activeFrameId;
+  }, [activeFrameId]);
+
+  useEffect(() => {
+    timelineFramesRef.current = timelineFrames;
+  }, [timelineFrames]);
+
+  useEffect(() => {
+    frameLayersRef.current = frameLayersById;
+  }, [frameLayersById]);
 
   useEffect(() => {
     canvasSizeRef.current = canvasSize;
@@ -2500,14 +3242,38 @@ export default function PixelStudio() {
       return;
     }
 
-    window.localStorage.setItem(STORAGE_LAST_ROOM, activeRoomId);
-    window.localStorage.setItem(STORAGE_USER_NAME, displayName);
-    window.localStorage.setItem(
-      ROOM_STORAGE_PREFIX + activeRoomId,
-      JSON.stringify({ canvasSize, layers, activeLayerId }),
-    );
-    window.localStorage.setItem(STORAGE_PALETTE, JSON.stringify(palette));
-  }, [activeLayerId, activeRoomId, canvasSize, displayName, layers, palette]);
+    if (roomStorageWriteTimerRef.current !== null) {
+      window.clearTimeout(roomStorageWriteTimerRef.current);
+    }
+
+    roomStorageWriteTimerRef.current = window.setTimeout(() => {
+      roomStorageWriteTimerRef.current = null;
+      window.localStorage.setItem(STORAGE_LAST_ROOM, activeRoomId);
+      window.localStorage.setItem(STORAGE_USER_NAME, displayName);
+      window.localStorage.setItem(
+        ROOM_STORAGE_PREFIX + activeRoomId,
+        JSON.stringify({
+          canvasSize,
+          layers,
+          activeLayerId,
+          frames: timelineFrames,
+          activeFrameId,
+          frameLayersById: {
+            ...frameLayersById,
+            [activeFrameId]: cloneLayers(layers),
+          },
+        }),
+      );
+      window.localStorage.setItem(STORAGE_PALETTE, JSON.stringify(palette));
+    }, 350);
+
+    return () => {
+      if (roomStorageWriteTimerRef.current !== null) {
+        window.clearTimeout(roomStorageWriteTimerRef.current);
+        roomStorageWriteTimerRef.current = null;
+      }
+    };
+  }, [activeFrameId, activeLayerId, activeRoomId, canvasSize, displayName, frameLayersById, layers, palette, timelineFrames]);
 
   useEffect(() => {
     if (typeof window === "undefined") {
@@ -2532,6 +3298,22 @@ export default function PixelStudio() {
 
     window.localStorage.setItem(STORAGE_BRUSH_SIZE, String(brushSize));
   }, [brushSize]);
+
+  useEffect(() => {
+    return () => {
+      if (pendingLayerRenderRef.current !== null) {
+        window.cancelAnimationFrame(pendingLayerRenderRef.current);
+      }
+
+      if (pendingHoverRenderRef.current !== null) {
+        window.cancelAnimationFrame(pendingHoverRenderRef.current);
+      }
+
+      if (roomStorageWriteTimerRef.current !== null) {
+        window.clearTimeout(roomStorageWriteTimerRef.current);
+      }
+    };
+  }, []);
 
   const finalizePolygonLasso = useCallback(() => {
     if (polygonLassoPoints.length < 2) {
@@ -2560,6 +3342,12 @@ export default function PixelStudio() {
       }
 
       if (event.ctrlKey || event.metaKey || event.altKey || isTextEditingTarget(target)) {
+        return;
+      }
+
+      if (key === "f2") {
+        event.preventDefault();
+        beginRenameLayer(activeLayerIdRef.current);
         return;
       }
 
@@ -2592,7 +3380,7 @@ export default function PixelStudio() {
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [activeTool, clearSelection, finalizePolygonLasso, handleRedo, handleUndo, polygonLassoPoints.length, selectTool]);
+  }, [activeTool, beginRenameLayer, clearSelection, finalizePolygonLasso, handleRedo, handleUndo, polygonLassoPoints.length, selectTool]);
 
   useEffect(() => {
     const supabase = getSupabaseBrowserClient();
@@ -2640,7 +3428,7 @@ export default function PixelStudio() {
           return;
         }
 
-        applyRemoteChanges(payload.changes);
+        applyRemoteChanges(payload.changes, payload.frameId);
       })
       .on("broadcast", { event: "snapshot" }, (message) => {
         const payload = message.payload as SnapshotPayload;
@@ -2653,7 +3441,14 @@ export default function PixelStudio() {
         const snapshotLayers = sanitizeLayers(payload.layers, snapshotCanvasSize);
 
         if (snapshotLayers) {
-          replaceRoomState(snapshotCanvasSize, snapshotLayers, payload.activeLayerId);
+          replaceRoomState(
+            snapshotCanvasSize,
+            snapshotLayers,
+            payload.activeLayerId,
+            payload.frames,
+            payload.activeFrameId,
+            payload.frameLayersById,
+          );
           resetHistory();
           return;
         }
@@ -2690,6 +3485,12 @@ export default function PixelStudio() {
             canvasSize: canvasSizeRef.current,
             layers: layersRef.current,
             activeLayerId: activeLayerIdRef.current,
+            frames: timelineFramesRef.current,
+            activeFrameId: activeFrameIdRef.current,
+            frameLayersById: {
+              ...frameLayersRef.current,
+              [activeFrameIdRef.current]: cloneLayers(layersRef.current),
+            },
             clientId,
             at: Date.now(),
           } satisfies SnapshotPayload,
@@ -2786,6 +3587,30 @@ export default function PixelStudio() {
     }
 
     const cell = CANVAS_RENDER_SIZE / canvasSize;
+    context.clearRect(0, 0, CANVAS_RENDER_SIZE, CANVAS_RENDER_SIZE);
+    drawTransparencyBackground(context, canvasSize);
+
+    compositeLayers(layers, canvasSize).forEach((pixel, index) => {
+      if (pixel === null) {
+        return;
+      }
+
+      const x = index % canvasSize;
+      const y = Math.floor(index / canvasSize);
+      context.fillStyle = pixel;
+      context.fillRect(x * cell, y * cell, cell, cell);
+    });
+  }, [canvasSize, layers]);
+
+  useEffect(() => {
+    const canvas = overlayCanvasRef.current;
+    const context = canvas?.getContext("2d");
+
+    if (!canvas || !context) {
+      return;
+    }
+
+    const cell = CANVAS_RENDER_SIZE / canvasSize;
     let previewColor: PixelColor = activeTool === "eraser" ? EMPTY_PIXEL : selectedColor;
     const movingState = selectionMoveRef.current;
     const displayedSelection = movingState
@@ -2800,29 +3625,10 @@ export default function PixelStudio() {
     }
 
     context.clearRect(0, 0, CANVAS_RENDER_SIZE, CANVAS_RENDER_SIZE);
-    drawTransparencyBackground(context, canvasSize);
-
-    [...layers].reverse().forEach((layer) => {
-      if (!layer.visible) {
-        return;
-      }
-
-      layer.pixels.forEach((pixel, index) => {
-        if (pixel === null) {
-          return;
-        }
-
-        const x = index % canvasSize;
-        const y = Math.floor(index / canvasSize);
-        context.fillStyle = pixel;
-        context.fillRect(x * cell, y * cell, cell, cell);
-      });
-    });
 
     if (movingState) {
-      drawSelectionMovePreview(context, movingState, canvasSize, cell);
+      drawSelectionMovePreview(context, movingState, canvasSize, cell, layers, activeLayer.id);
     }
-
 
     const shouldShowPaintPreview = !isSelectionTool(activeTool);
     const hoverPreviewCells =
@@ -2838,7 +3644,13 @@ export default function PixelStudio() {
       const isHoverPreview = previewCells.length === 0;
       let cellPreviewColor = previewColor;
 
-      const existingColor = pixels[toIndex(canvasSize, point.x, point.y)];
+      const index = toIndex(canvasSize, point.x, point.y);
+      const existingColor = pixels[index];
+      const isLockedTransparentPixel = isAlphaLocked && supportsLockAlpha(activeTool) && !existingColor;
+
+      if (isLockedTransparentPixel) {
+        return;
+      }
 
       if (activeTool === "tone") {
         cellPreviewColor = existingColor ? transformToneColor(existingColor, toneMode, toneStrength, toneHueShift) : EMPTY_PIXEL;
@@ -2846,11 +3658,13 @@ export default function PixelStudio() {
         cellPreviewColor = blendSourceOver(existingColor, cellPreviewColor);
       }
 
-      context.save();
+      const compositePreviewColor = compositePixelAt(layers, index, { layerId: activeLayer.id, color: cellPreviewColor });
 
-      if (cellPreviewColor) {
-        drawTransparencyCellBackground(context, point, cell);
-        context.fillStyle = cellPreviewColor;
+      context.save();
+      drawTransparencyCellBackground(context, point, cell);
+
+      if (compositePreviewColor) {
+        context.fillStyle = compositePreviewColor;
         context.fillRect(x, y, cell, cell);
       } else if (activeTool === "eraser") {
         drawTransparentCellMark(context, x, y, cell, isHoverPreview);
@@ -2877,11 +3691,13 @@ export default function PixelStudio() {
 
     drawSelectionMarchingAnts(context, displayedSelection, canvasSize, cell, selectionMarchOffset);
   }, [
+    activeLayer.id,
     activeTool,
     brushSize,
     canvasSize,
     filterPointsBySelection,
     hoverCell,
+    isAlphaLocked,
     layers,
     pixels,
     previewCells,
@@ -2896,7 +3712,7 @@ export default function PixelStudio() {
     toneStrength,
   ]);
 
-  const getCanvasCell = useCallback((event: ReactPointerEvent<HTMLCanvasElement>) => {
+  const getCanvasCellFromClient = useCallback((clientX: number, clientY: number) => {
     const canvas = canvasRef.current;
 
     if (!canvas) {
@@ -2905,8 +3721,8 @@ export default function PixelStudio() {
 
     const rect = canvas.getBoundingClientRect();
     const size = canvasSizeRef.current;
-    const x = Math.floor(((event.clientX - rect.left) / rect.width) * size);
-    const y = Math.floor(((event.clientY - rect.top) / rect.height) * size);
+    const x = Math.floor(((clientX - rect.left) / rect.width) * size);
+    const y = Math.floor(((clientY - rect.top) / rect.height) * size);
 
     if (!isInsideBoard(size, x, y)) {
       return null;
@@ -2914,6 +3730,45 @@ export default function PixelStudio() {
 
     return { x, y };
   }, []);
+
+  const getCanvasCell = useCallback(
+    (event: ReactPointerEvent<HTMLCanvasElement>) => getCanvasCellFromClient(event.clientX, event.clientY),
+    [getCanvasCellFromClient],
+  );
+
+  const getCoalescedCanvasCells = useCallback(
+    (event: ReactPointerEvent<HTMLCanvasElement>) => {
+      const nativeEvents = typeof event.nativeEvent.getCoalescedEvents === "function"
+        ? event.nativeEvent.getCoalescedEvents()
+        : [];
+      const sourceEvents = nativeEvents.length > 0 ? nativeEvents : [event.nativeEvent];
+      const cells: Point[] = [];
+      const seen = new Set<string>();
+      const appendCell = (cell: Point | null) => {
+        if (!cell) {
+          return;
+        }
+
+        const key = cell.x + ":" + cell.y;
+
+        if (seen.has(key)) {
+          return;
+        }
+
+        seen.add(key);
+        cells.push(cell);
+      };
+
+      sourceEvents.forEach((sourceEvent) => {
+        appendCell(getCanvasCellFromClient(sourceEvent.clientX, sourceEvent.clientY));
+      });
+
+      appendCell(getCanvasCellFromClient(event.nativeEvent.clientX, event.nativeEvent.clientY));
+
+      return cells;
+    },
+    [getCanvasCellFromClient],
+  );
 
   const sendCursor = useCallback(
     (x: number, y: number) => {
@@ -2935,6 +3790,34 @@ export default function PixelStudio() {
     },
     [clientId, displayName, sendRealtime, userColor],
   );
+
+  const updateHoverCell = useCallback((nextCell: Point | null) => {
+    const target = pendingHoverRenderRef.current !== null ? pendingHoverCellRef.current : hoverCellRef.current;
+
+    if (target?.x === nextCell?.x && target?.y === nextCell?.y) {
+      return;
+    }
+
+    pendingHoverCellRef.current = nextCell;
+
+    if (pendingHoverRenderRef.current !== null) {
+      return;
+    }
+
+    pendingHoverRenderRef.current = window.requestAnimationFrame(() => {
+      pendingHoverRenderRef.current = null;
+      const committedCell = pendingHoverCellRef.current;
+      pendingHoverCellRef.current = null;
+      const current = hoverCellRef.current;
+
+      if (current?.x === committedCell?.x && current?.y === committedCell?.y) {
+        return;
+      }
+
+      hoverCellRef.current = committedCell;
+      setHoverCell(committedCell);
+    });
+  }, []);
 
   const handleCanvasWheel = useCallback((event: WheelEvent) => {
     event.preventDefault();
@@ -3005,8 +3888,14 @@ export default function PixelStudio() {
     return () => viewport.removeEventListener("wheel", handleCanvasWheel);
   }, [handleCanvasWheel]);
 
+  const updateCanvasPanOffset = useCallback((nextOffset: Point) => {
+    canvasPanOffsetRef.current = nextOffset;
+    setCanvasPanOffset(nextOffset);
+  }, []);
+
   const beginCanvasPan = useCallback((clientX: number, clientY: number, pointerId?: number) => {
     const viewport = canvasViewportRef.current;
+    const offset = canvasPanOffsetRef.current;
 
     if (!viewport) {
       return false;
@@ -3018,23 +3907,37 @@ export default function PixelStudio() {
       clientY,
       scrollLeft: viewport.scrollLeft,
       scrollTop: viewport.scrollTop,
+      offsetX: offset.x,
+      offsetY: offset.y,
     };
     setIsPanning(true);
     return true;
   }, []);
 
-  const moveCanvasPan = useCallback((clientX: number, clientY: number) => {
-    const panState = panStateRef.current;
-    const viewport = canvasViewportRef.current;
+  const moveCanvasPan = useCallback(
+    (clientX: number, clientY: number) => {
+      const panState = panStateRef.current;
+      const viewport = canvasViewportRef.current;
 
-    if (!panState || !viewport) {
-      return false;
-    }
+      if (!panState || !viewport) {
+        return false;
+      }
 
-    viewport.scrollLeft = panState.scrollLeft - (clientX - panState.clientX);
-    viewport.scrollTop = panState.scrollTop - (clientY - panState.clientY);
-    return true;
-  }, []);
+      const deltaX = clientX - panState.clientX;
+      const deltaY = clientY - panState.clientY;
+      viewport.scrollLeft = panState.scrollLeft - deltaX;
+      viewport.scrollTop = panState.scrollTop - deltaY;
+
+      const scrollConsumedX = panState.scrollLeft - viewport.scrollLeft;
+      const scrollConsumedY = panState.scrollTop - viewport.scrollTop;
+      updateCanvasPanOffset({
+        x: panState.offsetX + deltaX - scrollConsumedX,
+        y: panState.offsetY + deltaY - scrollConsumedY,
+      });
+      return true;
+    },
+    [updateCanvasPanOffset],
+  );
 
   const finishCanvasPan = useCallback((target?: HTMLCanvasElement, pointerId?: number) => {
     if (pointerId !== undefined && target?.hasPointerCapture(pointerId)) {
@@ -3157,11 +4060,11 @@ export default function PixelStudio() {
     const cell = getCanvasCell(event);
 
     if (!cell) {
-      setHoverCell(null);
+      updateHoverCell(null);
       return;
     }
 
-    setHoverCell(cell);
+    updateHoverCell(cell);
     sendCursor(cell.x, cell.y);
 
     if (isSelectionTool(activeTool)) {
@@ -3190,12 +4093,13 @@ export default function PixelStudio() {
     if (activeTool === "pencil" || activeTool === "eraser" || activeTool === "tone") {
       strokeChangesRef.current.clear();
       strokeBasePixelsRef.current = [...pixelsRef.current];
+      beginStrokeDraftPixels();
       lastPaintedPointRef.current = cell;
       paintPencilTo(cell);
       return;
     }
 
-    setPreviewCells(getShapePoints(activeTool, cell, cell, canvasSizeRef.current, brushSize, isShapeFilled));
+    setPreviewCells(getShapePoints(activeTool, cell, cell, canvasSizeRef.current, brushSize, isShapeFilled, event.shiftKey, event.ctrlKey));
   };
 
   const handlePointerMove = (event: ReactPointerEvent<HTMLCanvasElement>) => {
@@ -3210,11 +4114,15 @@ export default function PixelStudio() {
     const cell = getCanvasCell(event);
 
     if (!cell) {
-      setHoverCell(null);
+      if (!isPointerDownRef.current) {
+        updateHoverCell(null);
+      }
       return;
     }
 
-    setHoverCell(cell);
+    if (!isPointerDownRef.current) {
+      updateHoverCell(cell);
+    }
     sendCursor(cell.x, cell.y);
 
     if (activeTool === "select-polygon" && polygonLassoPoints.length > 0 && !selectionMoveRef.current) {
@@ -3223,6 +4131,14 @@ export default function PixelStudio() {
 
     if (!isPointerDownRef.current) {
       return;
+    }
+
+    if (!event.currentTarget.hasPointerCapture(event.pointerId)) {
+      try {
+        event.currentTarget.setPointerCapture(event.pointerId);
+      } catch {
+        // Pointer capture can fail if the browser has already ended the pointer stream.
+      }
     }
 
     dragEndRef.current = cell;
@@ -3262,7 +4178,14 @@ export default function PixelStudio() {
     }
 
     if (activeTool === "pencil" || activeTool === "eraser" || activeTool === "tone") {
-      paintPencilTo(cell);
+      const strokeCells = getCoalescedCanvasCells(event);
+
+      if (strokeCells.length === 0) {
+        paintPencilTo(cell);
+      } else {
+        strokeCells.forEach((strokeCell) => paintPencilTo(strokeCell));
+      }
+
       return;
     }
 
@@ -3272,7 +4195,7 @@ export default function PixelStudio() {
       return;
     }
 
-    setPreviewCells(getShapePoints(activeTool, start, cell, canvasSizeRef.current, brushSize, isShapeFilled));
+    setPreviewCells(getShapePoints(activeTool, start, cell, canvasSizeRef.current, brushSize, isShapeFilled, event.shiftKey, event.ctrlKey));
   };
 
   const resetPointerState = () => {
@@ -3306,12 +4229,12 @@ export default function PixelStudio() {
     } else if (activeTool === "pencil" || activeTool === "eraser" || activeTool === "tone") {
       finishPencilStroke();
     } else if (start && end && activeTool !== "fill" && activeTool !== "eyedropper") {
-      const points = getShapePoints(activeTool, start, end, canvasSizeRef.current, brushSize, isShapeFilled);
+      const points = getShapePoints(activeTool, start, end, canvasSizeRef.current, brushSize, isShapeFilled, event.shiftKey, event.ctrlKey);
       commitCells(points, selectedColor, { operation: activeTool, blend: true });
     }
 
     resetPointerState();
-    setHoverCell(end ?? null);
+    updateHoverCell(end ?? null);
     setPreviewCells([]);
     setSelectionPreviewIndices([]);
 
@@ -3321,15 +4244,20 @@ export default function PixelStudio() {
   };
 
   const handlePointerCancel = (event: ReactPointerEvent<HTMLCanvasElement>) => {
+    if ((activeTool === "pencil" || activeTool === "eraser" || activeTool === "tone") && strokeChangesRef.current.size > 0) {
+      finishPencilStroke();
+    } else {
+      strokeChangesRef.current.clear();
+      strokeBasePixelsRef.current = null;
+    }
+
     resetPointerState();
     panStateRef.current = null;
     selectionMoveRef.current = null;
     lassoPathRef.current = [];
     setSelectionMoveOffset(null);
     setIsPanning(false);
-    strokeChangesRef.current.clear();
-    strokeBasePixelsRef.current = null;
-    setHoverCell(null);
+    updateHoverCell(null);
     setPreviewCells([]);
     setSelectionPreviewIndices([]);
 
@@ -3338,13 +4266,21 @@ export default function PixelStudio() {
     }
   };
 
+  const handleLostPointerCapture = (event: ReactPointerEvent<HTMLCanvasElement>) => {
+    if (!isPointerDownRef.current && !panStateRef.current) {
+      return;
+    }
+
+    handlePointerCancel(event);
+  };
+
   const handlePointerLeave = () => {
     if (panStateRef.current) {
       return;
     }
 
     if (!isPointerDownRef.current) {
-      setHoverCell(null);
+      updateHoverCell(null);
     }
   };
 
@@ -3364,10 +4300,17 @@ export default function PixelStudio() {
     setConnectionState(supabaseReady ? "connecting" : "offline");
     setRoomInput(nextRoom);
     setActiveRoomId(nextRoom);
-    replaceRoomState(roomState.canvasSize, roomState.layers, roomState.activeLayerId);
+    replaceRoomState(
+      roomState.canvasSize,
+      roomState.layers,
+      roomState.activeLayerId,
+      roomState.frames,
+      roomState.activeFrameId,
+      roomState.frameLayersById,
+    );
     resetHistory();
     setRemoteCursors({});
-    setHoverCell(null);
+    updateHoverCell(null);
     setPreviewCells([]);
     setFileStatus("");
   };
@@ -3381,7 +4324,7 @@ export default function PixelStudio() {
     replaceRoomState(newRoomCanvasSize, blankLayers);
     resetHistory();
     setRemoteCursors({});
-    setHoverCell(null);
+    updateHoverCell(null);
     setPreviewCells([]);
     setFileStatus("");
   };
@@ -3410,16 +4353,6 @@ export default function PixelStudio() {
     });
   };
 
-  const handleEditablePaletteAlphaChange = (alpha: number) => {
-    const currentDraft = normalizeHexColor(newPaletteColor);
-
-    if (currentDraft && selectedColor === currentDraft) {
-      handleSelectedColorAlphaChange(alpha);
-      return;
-    }
-
-    setNewPaletteColor(withColorAlpha(editablePaletteColor, alpha));
-  };
 
   const handleAddPaletteColor = () => {
     const color = normalizeHexColor(newPaletteColor);
@@ -3473,6 +4406,111 @@ export default function PixelStudio() {
     broadcastLayers(nextLayers, "toggle-layer");
   };
 
+  const handleSetLayerBlendMode = (layerId: string, blendMode: LayerBlendMode) => {
+    const nextBlendMode = sanitizeLayerBlendMode(blendMode);
+    const nextLayers = layersRef.current.map((layer) =>
+      layer.id === layerId ? { ...layer, blendMode: nextBlendMode } : layer,
+    );
+
+    replaceLayers(nextLayers, activeLayerIdRef.current);
+    broadcastLayers(nextLayers, "set-layer-blend-mode");
+  };
+
+  const handleSetLayerTransparency = (layerId: string, transparency: number) => {
+    const nextOpacity = DEFAULT_LAYER_OPACITY - clampNumber(transparency, 0, 100);
+    const nextLayers = layersRef.current.map((layer) =>
+      layer.id === layerId ? { ...layer, opacity: nextOpacity } : layer,
+    );
+
+    replaceLayers(nextLayers, activeLayerIdRef.current);
+    broadcastLayers(nextLayers, "set-layer-transparency");
+  };
+
+  const handleSetFrameLabel = (frameId: string, label: string) => {
+    setTimelineFrames((current) =>
+      current.map((frame, index) =>
+        frame.id === frameId ? { ...frame, label: label.trimStart().slice(0, 24) || "Frame " + (index + 1) } : frame,
+      ),
+    );
+  };
+
+  const handleSetFrameDuration = (frameId: string, durationMs: number) => {
+    setTimelineFrames((current) =>
+      current.map((frame) =>
+        frame.id === frameId ? { ...frame, durationMs: Math.round(clampNumber(durationMs, 20, 2000)) } : frame,
+      ),
+    );
+  };
+
+  const handleSelectFrame = (frameId: string) => {
+    if (frameId === activeFrameIdRef.current) {
+      return;
+    }
+
+    const targetLayers = frameLayersRef.current[frameId];
+
+    if (!targetLayers) {
+      return;
+    }
+
+    const currentFrameId = activeFrameIdRef.current;
+    const nextFrameLayersById = {
+      ...frameLayersRef.current,
+      [currentFrameId]: cloneLayers(layersRef.current),
+    };
+    frameLayersRef.current = nextFrameLayersById;
+    setFrameLayersById(nextFrameLayersById);
+    activeFrameIdRef.current = frameId;
+    setActiveFrameId(frameId);
+    replaceLayers(targetLayers, activeLayerIdRef.current);
+    resetHistory();
+    clearSelection();
+    updateHoverCell(null);
+    setPreviewCells([]);
+  };
+
+  const handleAddFrame = () => {
+    const nextFrameId = makeFrameId();
+    const previousFrame = timelineFrames[timelineFrames.length - 1];
+    const nextFrame = {
+      id: nextFrameId,
+      label: "Frame " + (timelineFrames.length + 1),
+      durationMs: previousFrame?.durationMs ?? 100,
+    };
+    const nextFrames = [...timelineFrames, nextFrame];
+    const nextLayers = cloneLayers(layersRef.current);
+    const nextFrameLayersById = {
+      ...frameLayersRef.current,
+      [activeFrameIdRef.current]: cloneLayers(layersRef.current),
+      [nextFrameId]: nextLayers,
+    };
+
+    setTimelineFrames(nextFrames);
+    frameLayersRef.current = nextFrameLayersById;
+    setFrameLayersById(nextFrameLayersById);
+    activeFrameIdRef.current = nextFrameId;
+    setActiveFrameId(nextFrameId);
+    replaceLayers(nextLayers, activeLayerIdRef.current);
+    resetHistory();
+    clearSelection();
+  };
+
+  const openLayerContextMenu = (layerId: string, event: ReactMouseEvent<HTMLElement>) => {
+    event.preventDefault();
+    selectLayer(layerId);
+    const point = getContextMenuPoint(event);
+    setLayerContextMenu({ id: layerId, ...point });
+    setFrameContextMenu(null);
+  };
+
+  const openFrameContextMenu = (frameId: string, event: ReactMouseEvent<HTMLElement>) => {
+    event.preventDefault();
+    handleSelectFrame(frameId);
+    const point = getContextMenuPoint(event);
+    setFrameContextMenu({ id: frameId, ...point });
+    setLayerContextMenu(null);
+  };
+
   const handleMoveLayer = (layerId: string, direction: -1 | 1) => {
     const current = layersRef.current;
     const index = current.findIndex((layer) => layer.id === layerId);
@@ -3504,6 +4542,10 @@ export default function PixelStudio() {
       : activeLayerIdRef.current;
 
     replaceLayers(nextLayers, nextActiveLayerId);
+
+    if (editingLayerId === layerId) {
+      cancelLayerRename();
+    }
 
     if (deletingActiveLayer) {
       clearSelection();
@@ -3543,10 +4585,17 @@ export default function PixelStudio() {
   };
 
   const handleExportProject = () => {
-    const project = createProjectFile(canvasSizeRef.current, layersRef.current, activeLayerIdRef.current);
+    const project = createProjectFile(
+      canvasSizeRef.current,
+      layersRef.current,
+      activeLayerIdRef.current,
+      timelineFrames,
+      frameLayersRef.current,
+      activeFrameIdRef.current,
+    );
     const blob = new Blob([JSON.stringify(project, null, 2)], { type: "application/json" });
     downloadBlob(activeRoomId + ".pixelroom", blob);
-    setFileStatus("作品ファイルを書き出しました");
+    setFileStatus("PR file saved");
   };
 
   const handleImportProject = async (event: ChangeEvent<HTMLInputElement>) => {
@@ -3563,7 +4612,7 @@ export default function PixelStudio() {
       const project = parseProjectFile(parsed);
 
       if (!project) {
-        setFileStatus("作品ファイルを読み込めませんでした");
+        setFileStatus("Could not load PR file");
         return;
       }
 
@@ -3572,14 +4621,21 @@ export default function PixelStudio() {
       setRoomInput(nextRoom);
       setActiveRoomId(nextRoom);
       setNewRoomCanvasSize(project.canvasSize);
-      replaceRoomState(project.canvasSize, project.layers, project.activeLayerId);
+      replaceRoomState(
+        project.canvasSize,
+        project.layers,
+        project.activeLayerId,
+        project.frames,
+        project.activeFrameId,
+        project.frameLayersById,
+      );
       resetHistory();
       setRemoteCursors({});
-      setHoverCell(null);
+      updateHoverCell(null);
       setPreviewCells([]);
-      setFileStatus("作品ファイルから新しい部屋を作成しました");
+      setFileStatus("New room created from PR file");
     } catch {
-      setFileStatus("作品ファイルを読み込めませんでした");
+      setFileStatus("Could not load PR file");
     } finally {
       input.value = "";
     }
@@ -3591,98 +4647,116 @@ export default function PixelStudio() {
     }
 
     await navigator.clipboard.writeText(inviteUrl);
-    setCopyLabel("コピー済み");
-    window.setTimeout(() => setCopyLabel("コピー"), 1400);
+    setCopyLabel("Copied");
+    window.setTimeout(() => setCopyLabel("Copy Join URL"), 1400);
   };
 
   return (
-    <main className="min-h-screen px-4 py-4 text-[#1c1f23] sm:px-6 lg:px-8">
-      <div className="mx-auto flex max-w-7xl flex-col gap-4">
-        <header className="flex flex-col justify-between gap-3 border-b border-[#cfd7df] pb-4 lg:flex-row lg:items-end">
-          <div>
-            <p className="text-xs font-semibold uppercase text-[#0f8b8d]">Pixel Room</p>
-            <h1 className="mt-1 text-3xl font-black leading-tight sm:text-4xl">
-              共同ピクセルスタジオ
-            </h1>
-          </div>
-          <div className="flex flex-wrap items-center gap-2 text-sm">
-            <span className="inline-flex items-center gap-2 rounded-md border border-[#cfd7df] bg-white px-3 py-2 font-semibold">
-              <span
-                className={
-                  "h-2.5 w-2.5 rounded-full " +
-                  (connectionState === "online"
-                    ? "bg-[#0f8b8d]"
-                    : connectionState === "connecting"
-                      ? "bg-[#ffb000]"
-                      : connectionState === "error"
-                        ? "bg-[#e84855]"
-                        : "bg-[#68717c]")
-                }
-              />
-              {connectionText}
-            </span>
-            <span className="rounded-md border border-[#cfd7df] bg-white px-3 py-2 font-semibold">
-              {activeRoomId}
-            </span>
-          </div>
-        </header>
-
+    <main className="min-h-screen px-4 py-3 text-[#1c1f23] sm:px-6 lg:px-8">
+      <div className="mx-auto flex max-w-7xl flex-col gap-3">
         <section className="grid gap-4 lg:grid-cols-[300px_minmax(0,1fr)_240px]">
-          <aside className="relative flex min-h-[320px] flex-col gap-4 border border-[#cfd7df] bg-white p-4 pb-12">
-            <form className="flex flex-col gap-3" onSubmit={handleJoinRoom}>
-              <label className="flex flex-col gap-1 text-sm font-semibold">
-                名前
-                <input
-                  className="h-11 rounded-md border border-[#cfd7df] px-3 text-base outline-none"
-                  value={userName}
-                  maxLength={24}
-                  onChange={(event) => setUserName(event.target.value)}
-                />
-              </label>
-              <label className="flex flex-col gap-1 text-sm font-semibold">
-                部屋キー
-                <input
-                  className="h-11 rounded-md border border-[#cfd7df] px-3 font-mono text-sm outline-none"
-                  value={roomInput}
-                  maxLength={48}
-                  onChange={(event) => setRoomInput(event.target.value)}
-                />
-              </label>
-              <label className="flex flex-col gap-1 text-sm font-semibold">
-                作成サイズ
-                <select
-                  className="h-11 rounded-md border border-[#cfd7df] bg-white px-3 text-base outline-none"
-                  value={newRoomCanvasSize}
-                  onChange={(event) => setNewRoomCanvasSize(safeCanvasSize(event.target.value))}
-                >
-                  {CANVAS_SIZES.map((size) => (
-                    <option key={size} value={size}>
-                      {size} x {size}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <div className="grid grid-cols-2 gap-2">
+          <aside className="relative flex min-h-[320px] flex-col gap-3 border border-[#cfd7df] bg-white p-3 pb-12">
+            <div className="grid grid-cols-2 gap-1 rounded-md border border-[#cfd7df] bg-[#eef2f6] p-1">
+              {(["room", "users"] as const).map((view) => (
                 <button
-                  className="h-11 rounded-md bg-[#1c1f23] px-3 font-bold text-white transition hover:bg-[#30363d]"
-                  type="submit"
-                >
-                  入室
-                </button>
-                <button
-                  className="h-11 rounded-md border border-[#1c1f23] bg-white px-3 font-bold transition hover:bg-[#eef2f6]"
+                  aria-pressed={leftPanelView === view}
+                  className={
+                    "h-8 rounded px-3 text-sm font-black transition " +
+                    (leftPanelView === view ? "bg-[#1c1f23] text-white" : "text-[#68717c] hover:bg-white")
+                  }
+                  key={view}
                   type="button"
-                  onClick={handleCreateRoom}
+                  onClick={() => setLeftPanelView(view)}
                 >
-                  作成
+                  {view === "room" ? "Room" : "Users"}
                 </button>
-              </div>
-            </form>
+              ))}
+            </div>
 
-            <div className="flex flex-col gap-2 border-t border-[#d8dee5] pt-4">
+            <div className="h-[230px] overflow-hidden">
+              {leftPanelView === "room" ? (
+                <form className="flex flex-col gap-2" onSubmit={handleJoinRoom}>
+                <label className="grid grid-cols-[82px_minmax(0,1fr)] items-center gap-2 text-xs font-bold">
+                  User Name
+                  <input
+                    className="h-9 rounded-md border border-[#cfd7df] px-3 text-sm outline-none"
+                    value={userName}
+                    maxLength={24}
+                    onChange={(event) => setUserName(event.target.value)}
+                  />
+                </label>
+                <label className="grid grid-cols-[82px_minmax(0,1fr)] items-center gap-2 text-xs font-bold">
+                  Room Key
+                  <input
+                    className="h-9 rounded-md border border-[#cfd7df] px-3 font-mono text-xs outline-none"
+                    value={roomInput}
+                    maxLength={48}
+                    onChange={(event) => setRoomInput(event.target.value)}
+                  />
+                </label>
+                <div className="grid grid-cols-[28px_minmax(0,1fr)_86px] items-center gap-2 text-xs font-bold">
+                  <span>URL</span>
+                  <input
+                    aria-label="Invite URL"
+                    className="h-8 min-w-0 rounded-md border border-[#cfd7df] px-2 font-mono text-xs text-[#68717c] outline-none"
+                    readOnly
+                    suppressHydrationWarning
+                    value={inviteUrl}
+                  />
+                  <button
+                    className="h-8 rounded-md bg-[#0f8b8d] px-1 text-[10px] font-bold leading-none text-white transition hover:bg-[#0b7375]"
+                    type="button"
+                    onClick={handleCopyInvite}
+                  >
+                    {copyLabel}
+                  </button>
+                </div>
+                <label className="grid grid-cols-[82px_minmax(0,1fr)] items-center gap-2 text-xs font-bold">
+                  Canvas Size
+                  <select
+                    className="h-9 rounded-md border border-[#cfd7df] bg-white px-3 text-sm outline-none"
+                    value={newRoomCanvasSize}
+                    onChange={(event) => setNewRoomCanvasSize(safeCanvasSize(event.target.value))}
+                  >
+                    {CANVAS_SIZES.map((size) => (
+                      <option key={size} value={size}>
+                        {size} x {size}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    className="h-9 rounded-md bg-[#1c1f23] px-3 text-sm font-bold text-white transition hover:bg-[#30363d]"
+                    type="submit"
+                  >
+                    Join
+                  </button>
+                  <button
+                    className="h-9 rounded-md border border-[#1c1f23] bg-white px-3 text-sm font-bold transition hover:bg-[#eef2f6]"
+                    type="button"
+                    onClick={handleCreateRoom}
+                  >
+                    Create
+                  </button>
+                </div>
+                </form>
+              ) : (
+                <div className="flex h-full flex-col gap-2 overflow-y-auto pr-1">
+                {visiblePeers.map((peer) => (
+                  <div className="flex items-center gap-2 rounded-md bg-[#eef2f6] px-3 py-2" key={peer.id}>
+                    <span className="h-3 w-3 shrink-0 rounded-full" style={{ backgroundColor: peer.color }} />
+                    <span className="min-w-0 truncate text-sm font-semibold">{peer.name}</span>
+                  </div>
+                ))}
+                </div>
+              )}
+            </div>
+
+            <div className="flex flex-col gap-2 border-t border-[#d8dee5] pt-3">
               <div className="flex w-full max-w-[268px] items-center justify-between gap-2">
                 <div>
-                  <h2 className="text-sm font-black">パレット</h2>
+                  <h2 className="text-sm font-black">Palette</h2>
                   <span className="font-mono text-xs text-[#68717c]">{selectedColorLabel}</span>
                 </div>
                 <button
@@ -3705,7 +4779,7 @@ export default function PixelStudio() {
 
                   return (
                     <button
-                      aria-label={isPaletteDeleteMode ? "色 " + color + " を削除" : "色 " + color}
+                      aria-label={isPaletteDeleteMode ? "Delete color " + color : "Select color " + color}
                       className={
                         "relative aspect-square w-full border-0 transition focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0f8b8d] " +
                         (isPaletteDeleteMode
@@ -3724,7 +4798,7 @@ export default function PixelStudio() {
                             ? "0 0 0 1px rgba(28, 31, 35, 0.85), inset 0 0 0 3px #ffffff, inset 0 0 0 4px rgba(28, 31, 35, 0.62)"
                             : "none",
                       }}
-                      title={isPaletteDeleteMode ? color + " を削除" : color}
+                      title={isPaletteDeleteMode ? "Delete " + color : color}
                       type="button"
                       onClick={() => {
                         if (isPaletteDeleteMode) {
@@ -3741,20 +4815,20 @@ export default function PixelStudio() {
               </div>
               <div className="grid grid-cols-[44px_minmax(0,1fr)_44px] gap-2 pt-1">
                 <input
-                  aria-label="追加する色"
+                  aria-label="New color"
                   className="h-11 w-11 rounded-md border border-[#cfd7df] bg-white p-1"
                   type="color"
                   value={getColorBase(editablePaletteColor)}
                   onChange={(event) => setNewPaletteColor(withColorAlpha(event.target.value, editablePaletteAlpha))}
                 />
                 <input
-                  className="h-11 rounded-md border border-[#cfd7df] px-3 font-mono text-sm outline-none"
+                  className="h-9 rounded-md border border-[#cfd7df] px-3 font-mono text-xs outline-none"
                   maxLength={9}
                   value={newPaletteColor}
                   onChange={(event) => setNewPaletteColor(event.target.value)}
                 />
                 <button
-                  aria-label="色を追加"
+                  aria-label="Add color"
                   className="h-11 rounded-md bg-[#0f8b8d] text-xl font-black text-white transition hover:bg-[#0b7375]"
                   type="button"
                   onClick={handleAddPaletteColor}
@@ -3762,82 +4836,16 @@ export default function PixelStudio() {
                   +
                 </button>
               </div>
-              <label className="flex items-center gap-2 rounded-md bg-[#eef2f6] px-3 py-2 text-sm font-bold">
-                追加色 不透明度
-                <input
-                  aria-label="追加色の不透明度"
-                  className="w-full accent-[#0f8b8d]"
-                  max={100}
-                  min={0}
-                  type="range"
-                  value={editablePaletteAlpha}
-                  onChange={(event) => handleEditablePaletteAlphaChange(Number(event.target.value))}
-                />
-                <span className="w-10 text-right font-mono text-xs">{editablePaletteAlpha}%</span>
-              </label>
             </div>
 
-            <div className="flex flex-col gap-3 border-t border-[#d8dee5] pt-4">
-              <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)] gap-2">
-                <label className="flex h-11 items-center justify-between gap-2 rounded-md border border-[#cfd7df] bg-white px-3 text-sm font-bold">
-                  <span className="shrink-0">PNG倍率</span>
-                  <select
-                    aria-label="PNG倍率"
-                    className="min-w-0 bg-transparent font-mono text-sm outline-none"
-                    value={exportScale}
-                    onChange={(event) => {
-                      const next = Number(event.target.value);
-                      setExportScale(EXPORT_SCALES.includes(next as (typeof EXPORT_SCALES)[number]) ? next : 16);
-                    }}
-                  >
-                    {EXPORT_SCALES.map((scale) => (
-                      <option key={scale} value={scale}>
-                        {scale}x
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <button
-                  className="h-11 rounded-md bg-[#1c1f23] px-3 text-sm font-black text-white transition hover:bg-[#30363d]"
-                  type="button"
-                  onClick={handleExport}
-                >
-                  Save PNG
-                </button>
-              </div>
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  className="h-10 rounded-md border border-[#cfd7df] bg-white px-3 text-sm font-bold transition hover:bg-[#eef2f6]"
-                  type="button"
-                  onClick={handleExportProject}
-                >
-                  作品保存
-                </button>
-                <button
-                  className="h-10 rounded-md border border-[#cfd7df] bg-white px-3 text-sm font-bold transition hover:bg-[#eef2f6]"
-                  type="button"
-                  onClick={() => fileInputRef.current?.click()}
-                >
-                  作品読込
-                </button>
-              </div>
-              <input
-                ref={fileInputRef}
-                className="hidden"
-                type="file"
-                accept=".pixelroom,application/json"
-                onChange={(event) => void handleImportProject(event)}
-              />
-              {fileStatus ? <p className="text-xs font-semibold text-[#68717c]">{fileStatus}</p> : null}
-            </div>
           </aside>
 
           <section className="flex min-w-0 flex-col gap-3 border border-[#cfd7df] bg-white p-3">
-            <div className="flex h-[104px] flex-wrap items-start gap-2 overflow-y-auto border-b border-[#d8dee5] pb-2 text-sm">
+            <div className="flex h-[80px] flex-wrap items-start gap-2 overflow-y-auto border-b border-[#d8dee5] pb-2 text-sm">
               <label className="flex items-center gap-2 rounded-md bg-[#eef2f6] px-3 py-2 font-bold">
-                ブラシ
+                Brush Size
                 <input
-                  aria-label="ブラシの太さ"
+                  aria-label="Brush size"
                   className="w-28 accent-[#0f8b8d]"
                   max={BRUSH_SIZE_MAX}
                   min={BRUSH_SIZE_MIN}
@@ -3850,18 +4858,34 @@ export default function PixelStudio() {
 
               {selectedColor ? (
                 <label className="flex items-center gap-2 rounded-md bg-[#eef2f6] px-3 py-2 font-bold">
-                  不透明度
+                  Transparency
                   <input
-                    aria-label="選択色の不透明度"
+                    aria-label="Selected color transparency"
                     className="w-24 accent-[#0f8b8d]"
                     max={100}
                     min={0}
                     type="range"
-                    value={selectedColorAlpha}
-                    onChange={(event) => handleSelectedColorAlphaChange(Number(event.target.value))}
+                    value={selectedColorTransparency}
+                    onChange={(event) => handleSelectedColorAlphaChange(100 - Number(event.target.value))}
                   />
-                  <span className="w-10 text-right font-mono text-xs">{selectedColorAlpha}%</span>
+                  <span className="w-10 text-right font-mono text-xs">{selectedColorTransparency}%</span>
                 </label>
+              ) : null}
+
+              {supportsLockAlpha(activeTool) ? (
+                <button
+                  aria-pressed={isAlphaLocked}
+                  className={
+                    "h-9 rounded-md border px-3 text-xs font-black transition " +
+                    (isAlphaLocked
+                      ? "border-[#1c1f23] bg-[#1c1f23] text-white"
+                      : "border-[#cfd7df] bg-white text-[#68717c] hover:bg-[#eef2f6]")
+                  }
+                  type="button"
+                  onClick={() => setIsAlphaLocked((current) => !current)}
+                >
+                  Lock Alpha
+                </button>
               ) : null}
 
               {isShapeTool(activeTool) ? (
@@ -3877,7 +4901,7 @@ export default function PixelStudio() {
                       type="button"
                       onClick={() => setIsShapeFilled(filled)}
                     >
-                      {filled ? "塗り" : "枠"}
+                      {filled ? "Fill" : "Outline"}
                     </button>
                   ))}
                 </div>
@@ -3886,7 +4910,7 @@ export default function PixelStudio() {
               {isSelectionTool(activeTool) ? (
                 <div className="flex flex-wrap items-center gap-2">
                   <div className="flex items-center gap-2 rounded-md bg-[#eef2f6] px-3 py-2 font-bold">
-                    選択
+                    Selection
                     <span className="font-mono text-xs">{selectionCount}</span>
                   </div>
                   <button
@@ -3895,7 +4919,7 @@ export default function PixelStudio() {
                     type="button"
                     onClick={clearSelection}
                   >
-                    解除
+                    Clear
                   </button>
                 </div>
               ) : null}
@@ -3903,9 +4927,9 @@ export default function PixelStudio() {
               {activeTool === "magic-wand" ? (
                 <div className="flex flex-wrap items-center gap-2">
                   <label className="flex items-center gap-2 rounded-md bg-[#eef2f6] px-3 py-2 font-bold">
-                    しきい値
+                    Threshold
                     <input
-                      aria-label="マジックウォンドのしきい値"
+                      aria-label="Magic wand threshold"
                       className="w-24 accent-[#0f8b8d]"
                       max={WAND_THRESHOLD_MAX}
                       min={WAND_THRESHOLD_MIN}
@@ -3929,7 +4953,7 @@ export default function PixelStudio() {
                         type="button"
                         onClick={() => setWandMode(mode)}
                       >
-                        {mode === "all" ? "全体" : "連結"}
+                        {mode === "all" ? "All" : "Contiguous"}
                       </button>
                     ))}
                   </div>
@@ -3952,14 +4976,14 @@ export default function PixelStudio() {
                         type="button"
                         onClick={() => setToneMode(mode)}
                       >
-                        {mode === "shadow" ? "影" : "光"}
+                        {mode === "shadow" ? "Shadow" : "Light"}
                       </button>
                     ))}
                   </div>
                   <label className="flex items-center gap-2 rounded-md bg-[#eef2f6] px-3 py-2 font-bold">
-                    強さ
+                    Strength
                     <input
-                      aria-label="影と光の強さ"
+                      aria-label="Shadow and light strength"
                       className="w-24 accent-[#0f8b8d]"
                       max={TONE_STRENGTH_MAX}
                       min={TONE_STRENGTH_MIN}
@@ -3972,9 +4996,9 @@ export default function PixelStudio() {
                     <span className="w-9 text-right font-mono text-xs">{toneStrength}%</span>
                   </label>
                   <label className="flex items-center gap-2 rounded-md bg-[#eef2f6] px-3 py-2 font-bold">
-                    色味
+                    Hue
                     <input
-                      aria-label="影と光の色味"
+                      aria-label="Shadow and light hue"
                       className="w-24 accent-[#0f8b8d]"
                       max={TONE_HUE_SHIFT_MAX}
                       min={TONE_HUE_SHIFT_MIN}
@@ -3989,44 +5013,40 @@ export default function PixelStudio() {
                   <div className="flex items-center gap-2 rounded-md bg-[#eef2f6] px-3 py-2 font-bold">
                     <span>{toneModeLabel}</span>
                     <span className="h-5 w-5 rounded border border-[#cfd7df]" style={getSwatchBackground(toneBaseColor)} />
-                    <span className="text-[#68717c]">→</span>
+                    <span className="text-[#68717c]">-&gt;</span>
                     <span className="h-5 w-5 rounded border border-[#cfd7df]" style={getSwatchBackground(tonePreviewColor)} />
                   </div>
                 </div>
               ) : null}
 
-              <div className="flex min-w-0 flex-1 justify-end gap-2">
-                <input
-                  aria-label="招待リンク"
-                  className="hidden min-w-0 max-w-md flex-1 rounded-md border border-[#cfd7df] px-3 py-2 font-mono text-xs text-[#68717c] outline-none md:block"
-                  readOnly
-                  suppressHydrationWarning
-                  value={inviteUrl}
-                />
-                <button
-                  className="h-10 rounded-md bg-[#0f8b8d] px-4 font-bold text-white transition hover:bg-[#0b7375]"
-                  type="button"
-                  onClick={handleCopyInvite}
-                >
-                  {copyLabel}
-                </button>
-              </div>
+
             </div>
 
             <div
               ref={canvasViewportRef}
-              className="relative flex h-[72vh] min-h-[320px] max-h-[760px] min-w-0 overflow-auto overscroll-contain bg-[#eef2f6] p-2 sm:p-4"
+              className="relative flex h-[60vh] min-h-[300px] max-h-[640px] min-w-0 overflow-auto overscroll-contain bg-[#eef2f6] p-2 sm:p-4"
             >
-              <div className="m-auto min-w-max">
+              <div
+                className={
+                  "relative m-auto min-w-max select-none border border-[#1c1f23] bg-white " +
+                  (isPanning ? "cursor-grabbing" : "cursor-crosshair")
+                }
+                style={{ width: displayCanvasSize, height: displayCanvasSize, transform: canvasPanTransform }}
+              >
                 <canvas
-                  aria-label="ピクセルキャンバス"
-                  className={
-                    "pixel-canvas select-none border border-[#1c1f23] bg-white " +
-                    (isPanning ? "cursor-grabbing" : "cursor-crosshair")
-                  }
+                  aria-hidden="true"
+                  className="pixel-canvas pointer-events-none absolute inset-0 block"
                   height={CANVAS_RENDER_SIZE}
                   ref={canvasRef}
                   style={{ width: displayCanvasSize, height: displayCanvasSize }}
+                  width={CANVAS_RENDER_SIZE}
+                />
+                <canvas
+                  aria-label="Pixel canvas"
+                  className="pixel-canvas absolute inset-0 block"
+                  height={CANVAS_RENDER_SIZE}
+                  ref={overlayCanvasRef}
+                  style={{ width: displayCanvasSize, height: displayCanvasSize, touchAction: "none" }}
                   tabIndex={0}
                   width={CANVAS_RENDER_SIZE}
                   onAuxClick={(event) => {
@@ -4038,6 +5058,7 @@ export default function PixelStudio() {
                   onDoubleClick={handleCanvasDoubleClick}
                   onPointerCancel={handlePointerCancel}
                   onPointerDown={handlePointerDown}
+                  onLostPointerCapture={handleLostPointerCapture}
                   onPointerLeave={handlePointerLeave}
                   onPointerMove={handlePointerMove}
                   onPointerUp={handlePointerUp}
@@ -4047,175 +5068,136 @@ export default function PixelStudio() {
             </div>
           </section>
 
-          <aside className="relative flex min-h-[320px] flex-col gap-4 border border-[#cfd7df] bg-white p-4 pb-12">
-            <div>
-              <h2 className="text-sm font-black">参加者</h2>
-              <div className="mt-3 flex flex-col gap-2">
-                {visiblePeers.map((peer) => (
-                  <div className="flex items-center gap-2 rounded-md bg-[#eef2f6] px-3 py-2" key={peer.id}>
-                    <span
-                      className="h-3 w-3 shrink-0 rounded-full"
-                      style={{ backgroundColor: peer.color }}
-                    />
-                    <span className="min-w-0 truncate text-sm font-semibold">{peer.name}</span>
-                  </div>
-                ))}
-              </div>
-            </div>
+          <aside className="relative grid min-h-[320px] grid-cols-[42px_minmax(0,1fr)] gap-3 border border-[#cfd7df] bg-white p-3 pb-12">
+            <div ref={toolMenuRef} className="grid w-[42px] grid-cols-1 gap-0 self-start">
+              {TOOL_GROUPS.map((group) => {
+                const isActiveGroup = group.tools.includes(activeTool);
+                const visibleTool = getToolConfig(isActiveGroup ? activeTool : group.primaryTool);
+                const isMenuOpen = openToolGroupId === group.id;
 
-            <div className="border-t border-[#d8dee5] pt-4">
-              <h2 className="text-sm font-black text-[#1c1f23]">ツール</h2>
-              <div ref={toolMenuRef} className="mt-3 grid w-[144px] grid-cols-2 gap-2">
-                {TOOL_GROUPS.map((group) => {
-                  const isActiveGroup = group.tools.includes(activeTool);
-                  const visibleTool = getToolConfig(isActiveGroup ? activeTool : group.primaryTool);
-                  const isMenuOpen = openToolGroupId === group.id;
-
-                  return (
-                    <div className="relative" key={group.id}>
-                      <button
-                        aria-expanded={group.tools.length > 1 ? isMenuOpen : undefined}
-                        aria-haspopup={group.tools.length > 1 ? "menu" : undefined}
-                        aria-label={group.label}
-                        aria-keyshortcuts={group.shortcut}
-                        aria-pressed={isActiveGroup}
-                        className={
-                          "relative flex h-[68px] w-[68px] items-center justify-center overflow-hidden rounded-none border-2 p-0 text-lg font-black transition " +
-                          (isActiveGroup
-                            ? "border-[#1c1f23] bg-[#c3cad2] text-[#1c1f23]"
-                            : "border-[#8d98a5] bg-[#e7ebef] text-[#1c1f23] hover:bg-[#d8dee5]")
-                        }
-                        title={group.shortcut ? group.label + " (" + group.shortcut + ")" : group.label}
-                        type="button"
-                        onClick={() => selectToolGroup(group.id, group.tools)}
-                      >
-                        {visibleTool.spriteIndex !== undefined ? (
-                          <span
-                            aria-hidden="true"
-                            className="tool-icon-pixel block h-full w-full bg-no-repeat"
-                            style={getToolIconStyle(visibleTool.spriteIndex)}
-                          />
-                        ) : (
-                          <span className="text-base font-black">{visibleTool.fallbackIcon}</span>
-                        )}
-                        {group.tools.length > 1 ? (
-                          <span className="pointer-events-none absolute bottom-0 right-0 h-3 w-3 border-l-2 border-t-2 border-[#1c1f23] bg-white/85" />
-                        ) : null}
-                      </button>
-
-                      {group.tools.length > 1 && isMenuOpen ? (
-                        <div className="absolute left-0 top-full z-30 mt-2 flex w-[68px] flex-col gap-1 border-2 border-[#1c1f23] bg-white p-1 shadow-lg">
-                          {group.tools.map((toolId) => {
-                            const tool = getToolConfig(toolId);
-                            const isActiveTool = activeTool === toolId;
-
-                            return (
-                              <button
-                                aria-label={tool.label}
-                                aria-keyshortcuts={tool.shortcut}
-                                aria-pressed={isActiveTool}
-                                className={
-                                  "flex h-[56px] w-[56px] items-center justify-center overflow-hidden rounded-none border-2 p-0 transition " +
-                                  (isActiveTool
-                                    ? "border-[#1c1f23] bg-[#c3cad2]"
-                                    : "border-[#8d98a5] bg-[#e7ebef] hover:bg-[#d8dee5]")
-                                }
-                                key={toolId}
-                                title={tool.shortcut ? tool.label + " (" + tool.shortcut + ")" : tool.label}
-                                type="button"
-                                onClick={() => selectTool(toolId)}
-                              >
-                                {tool.spriteIndex !== undefined ? (
-                                  <span
-                                    aria-hidden="true"
-                                    className="tool-icon-pixel block h-full w-full bg-no-repeat"
-                                    style={getToolIconStyle(tool.spriteIndex)}
-                                  />
-                                ) : (
-                                  <span className="text-base font-black">{tool.fallbackIcon}</span>
-                                )}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      ) : null}
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-            <div className="mt-auto border-t border-[#d8dee5] pt-4">
-              <div className="flex items-center justify-between gap-2">
-                <h2 className="text-sm font-black text-[#1c1f23]">Layers</h2>
-                <button
-                  aria-label="レイヤーを追加"
-                  className="h-8 w-8 border-2 border-[#1c1f23] bg-[#e7ebef] text-sm font-black transition hover:bg-[#d8dee5]"
-                  type="button"
-                  onClick={handleAddLayer}
-                >
-                  +
-                </button>
-              </div>
-              <div className="mt-3 flex max-h-56 flex-col gap-2 overflow-y-auto pr-1">
-                {layers.map((layer, index) => {
-                  const isActiveLayer = layer.id === activeLayer.id;
-
-                  return (
-                    <div
+                return (
+                  <div className="relative" key={group.id}>
+                    <button
+                      aria-expanded={group.tools.length > 1 ? isMenuOpen : undefined}
+                      aria-haspopup={group.tools.length > 1 ? "menu" : undefined}
+                      aria-label={group.label}
+                      aria-keyshortcuts={group.shortcut}
+                      aria-pressed={isActiveGroup}
                       className={
-                        "grid grid-cols-[28px_minmax(0,1fr)_28px_28px_28px] items-center gap-1 border-2 p-1 " +
-                        (isActiveLayer ? "border-[#1c1f23] bg-[#c3cad2]" : "border-[#8d98a5] bg-[#e7ebef]")
+                        "relative flex h-[42px] w-[42px] items-center justify-center overflow-hidden rounded-none border-2 p-0 text-sm font-black transition " +
+                        (isActiveGroup
+                          ? "border-[#1c1f23] bg-[#c3cad2] text-[#1c1f23]"
+                          : "border-[#8d98a5] bg-[#e7ebef] text-[#1c1f23] hover:bg-[#d8dee5]")
                       }
-                      key={layer.id}
+                      title={group.shortcut ? group.label + " (" + group.shortcut + ")" : group.label}
+                      type="button"
+                      onClick={() => selectToolGroup(group.id, group.tools)}
                     >
-                      <button
-                        aria-label={layer.visible ? layer.name + " を非表示" : layer.name + " を表示"}
-                        aria-pressed={layer.visible}
-                        className="h-7 w-7 border border-[#8d98a5] bg-white text-xs font-black transition hover:bg-[#eef2f6]"
-                        type="button"
-                        onClick={() => handleToggleLayerVisibility(layer.id)}
-                      >
-                        {layer.visible ? "●" : "○"}
-                      </button>
-                      <button
-                        aria-pressed={isActiveLayer}
-                        className="min-w-0 truncate px-2 text-left text-xs font-black"
-                        title={layer.name}
-                        type="button"
-                        onClick={() => selectLayer(layer.id)}
-                      >
-                        {layer.name}
-                      </button>
-                      <button
-                        aria-label={layer.name + " を上へ移動"}
-                        className="h-7 w-7 border border-[#8d98a5] bg-white text-xs font-black transition hover:bg-[#eef2f6] disabled:cursor-not-allowed disabled:opacity-35"
-                        disabled={index === 0}
-                        type="button"
-                        onClick={() => handleMoveLayer(layer.id, -1)}
-                      >
-                        ↑
-                      </button>
-                      <button
-                        aria-label={layer.name + " を下へ移動"}
-                        className="h-7 w-7 border border-[#8d98a5] bg-white text-xs font-black transition hover:bg-[#eef2f6] disabled:cursor-not-allowed disabled:opacity-35"
-                        disabled={index === layers.length - 1}
-                        type="button"
-                        onClick={() => handleMoveLayer(layer.id, 1)}
-                      >
-                        ↓
-                      </button>
-                      <button
-                        aria-label={layer.name + " を削除"}
-                        className="h-7 w-7 border border-[#8d98a5] bg-white text-xs font-black transition hover:bg-[#f8d7dc] disabled:cursor-not-allowed disabled:opacity-35"
-                        disabled={layers.length <= 1}
-                        type="button"
-                        onClick={() => handleDeleteLayer(layer.id)}
-                      >
-                        ×
-                      </button>
-                    </div>
-                  );
-                })}
+                      {visibleTool.spriteIndex !== undefined ? (
+                        <span
+                          aria-hidden="true"
+                          className="tool-icon-pixel block h-full w-full bg-no-repeat"
+                          style={getToolIconStyle(visibleTool.spriteIndex)}
+                        />
+                      ) : (
+                        <span className="text-xs font-black">{visibleTool.fallbackIcon}</span>
+                      )}
+                      {group.tools.length > 1 ? (
+                        <span className="pointer-events-none absolute bottom-0 right-0 h-2 w-2 border-l-2 border-t-2 border-[#1c1f23] bg-white/85" />
+                      ) : null}
+                    </button>
+
+                    {group.tools.length > 1 && isMenuOpen ? (
+                      <div className="absolute right-full top-0 z-30 mr-1 flex w-[42px] flex-col gap-0 border-2 border-[#1c1f23] bg-white p-0 shadow-lg">
+                        {group.tools.map((toolId) => {
+                          const tool = getToolConfig(toolId);
+                          const isActiveTool = activeTool === toolId;
+
+                          return (
+                            <button
+                              aria-label={tool.label}
+                              aria-keyshortcuts={tool.shortcut}
+                              aria-pressed={isActiveTool}
+                              className={
+                                "flex h-[38px] w-[38px] items-center justify-center overflow-hidden rounded-none border-2 p-0 transition " +
+                                (isActiveTool
+                                  ? "border-[#1c1f23] bg-[#c3cad2]"
+                                  : "border-[#8d98a5] bg-[#e7ebef] hover:bg-[#d8dee5]")
+                              }
+                              key={toolId}
+                              title={tool.shortcut ? tool.label + " (" + tool.shortcut + ")" : tool.label}
+                              type="button"
+                              onClick={() => selectTool(toolId)}
+                            >
+                              {tool.spriteIndex !== undefined ? (
+                                <span
+                                  aria-hidden="true"
+                                  className="tool-icon-pixel block h-full w-full bg-no-repeat"
+                                  style={getToolIconStyle(tool.spriteIndex)}
+                                />
+                              ) : (
+                                <span className="text-xs font-black">{tool.fallbackIcon}</span>
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ) : null}
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="flex min-h-0 flex-col gap-3">
+              <div className="grid gap-2 border-2 border-[#8d98a5] bg-[#e7ebef] p-2">
+                <h2 className="text-xs font-black uppercase tracking-wide text-[#68717c]">Files</h2>
+                <label className="grid grid-cols-[78px_minmax(0,1fr)] items-center gap-2 text-xs font-black text-[#1c1f23]">
+                  PNG Ratio:
+                  <select
+                    aria-label="PNG ratio"
+                    className="h-9 border border-[#8d98a5] bg-white px-2 font-mono text-xs font-black outline-none focus:ring-2 focus:ring-[#0f8b8d]"
+                    value={exportScale}
+                    onChange={(event) => {
+                      const next = Number(event.target.value);
+                      setExportScale(EXPORT_SCALES.includes(next as (typeof EXPORT_SCALES)[number]) ? next : 16);
+                    }}
+                  >
+                    {EXPORT_SCALES.map((scale) => (
+                      <option key={scale} value={scale}>
+                        {scale}x
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <button
+                  className="h-9 w-full whitespace-nowrap border-2 border-[#1c1f23] bg-[#1c1f23] px-3 text-xs font-black text-white transition hover:bg-[#30363d]"
+                  type="button"
+                  onClick={handleExport}
+                >
+                  Save PNG
+                </button>
+                <button
+                  className="h-9 border border-[#8d98a5] bg-white px-2 text-xs font-black transition hover:bg-[#eef2f6]"
+                  type="button"
+                  onClick={handleExportProject}
+                >
+                  Save PR File
+                </button>
+                <button
+                  className="h-9 border border-[#8d98a5] bg-white px-2 text-xs font-black transition hover:bg-[#eef2f6]"
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                >
+                  Load PR File
+                </button>
+                <input
+                  ref={fileInputRef}
+                  className="hidden"
+                  type="file"
+                  accept=".pixelroom,application/json"
+                  onChange={(event) => void handleImportProject(event)}
+                />
+                {fileStatus ? <p className="text-[11px] font-semibold leading-snug text-[#68717c]">{fileStatus}</p> : null}
               </div>
             </div>
             <div className="pointer-events-none absolute bottom-3 right-3 rounded border border-[#1c1f23] bg-white/90 px-2 py-1 font-mono text-xs font-black text-[#1c1f23] shadow-sm">
@@ -4223,6 +5205,340 @@ export default function PixelStudio() {
             </div>
           </aside>
         </section>
+
+        <section className="min-h-[190px] border border-[#cfd7df] bg-white p-3">
+          <div className="grid gap-3 lg:grid-cols-[300px_minmax(0,1fr)]">
+            <div className="flex min-w-0 flex-col gap-2">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-sm font-black text-[#1c1f23]">Layers</h2>
+                <button
+                  aria-label="Add layer"
+                  className="h-8 w-8 border-2 border-[#1c1f23] bg-[#e7ebef] text-sm font-black transition hover:bg-[#d8dee5]"
+                  type="button"
+                  onClick={handleAddLayer}
+                >
+                  +
+                </button>
+              </div>
+            </div>
+
+            <div className="flex min-w-0 items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <h2 className="text-sm font-black text-[#1c1f23]">Frames</h2>
+                <button
+                  aria-label="Add frame"
+                  className="h-8 w-8 border-2 border-[#1c1f23] bg-[#e7ebef] text-sm font-black transition hover:bg-[#d8dee5]"
+                  type="button"
+                  onClick={handleAddFrame}
+                >
+                  +
+                </button>
+              </div>
+              <span className="font-mono text-xs font-black text-[#68717c]">{frameCountLabel}</span>
+            </div>
+          </div>
+
+          <div className="mt-2 max-h-[240px] overflow-auto border-2 border-[#8d98a5] bg-[#eef2f6]">
+            <div className="grid min-w-max gap-0" style={{ gridTemplateColumns: timelineGridTemplateColumns }}>
+              <div className="sticky left-0 top-0 z-30 flex h-8 items-center border-b border-r border-[#8d98a5] bg-[#d8dee5] px-2 text-xs font-black uppercase tracking-wide text-[#68717c]">
+                Layer / Frame
+              </div>
+              {timelineFrames.map((frame, frameIndex) => {
+                const isActiveFrame = frame.id === activeFrameId;
+                const frameNumber = frameIndex + 1;
+
+                return (
+                  <button
+                    aria-label={"Select frame " + frameNumber}
+                    aria-pressed={isActiveFrame}
+                    className={
+                      "sticky top-0 z-20 h-8 border-b border-r border-[#8d98a5] px-2 text-xs font-black transition " +
+                      (isActiveFrame ? "bg-[#1c1f23] text-white" : "bg-[#e7ebef] text-[#1c1f23] hover:bg-[#d8dee5]")
+                    }
+                    key={frame.id}
+                    title={frame.label}
+                    type="button"
+                    onClick={() => handleSelectFrame(frame.id)}
+                    onContextMenu={(event) => openFrameContextMenu(frame.id, event)}
+                  >
+                    {frameNumber}
+                  </button>
+                );
+              })}
+
+              {layers.map((layer, index) => {
+                const isActiveLayer = layer.id === activeLayer.id;
+
+                return (
+                  <Fragment key={layer.id}>
+                    <div
+                      className={
+                        "sticky left-0 z-10 grid h-8 grid-cols-[24px_minmax(0,1fr)_24px_24px_24px] items-center gap-px border-b border-r border-[#8d98a5] px-1 " +
+                        (isActiveLayer ? "bg-[#c3cad2]" : "bg-[#e7ebef]")
+                      }
+                      onContextMenu={(event) => openLayerContextMenu(layer.id, event)}
+                    >
+                      <button
+                        aria-label={layer.visible ? "Hide " + layer.name : "Show " + layer.name}
+                        aria-pressed={layer.visible}
+                        className="h-6 w-6 border border-[#8d98a5] bg-white text-[10px] font-black transition hover:bg-[#eef2f6]"
+                        type="button"
+                        onClick={() => handleToggleLayerVisibility(layer.id)}
+                      >
+                        {layer.visible ? "V" : "-"}
+                      </button>
+                      {editingLayerId === layer.id ? (
+                        <input
+                          aria-label={"Rename " + layer.name}
+                          className="h-6 min-w-0 border border-[#1c1f23] bg-white px-2 text-xs font-black outline-none focus:ring-2 focus:ring-[#0f8b8d]"
+                          maxLength={32}
+                          ref={layerNameInputRef}
+                          value={editingLayerName}
+                          onBlur={() => commitLayerRename(layer.id)}
+                          onChange={(event) => setEditingLayerName(event.target.value)}
+                          onClick={(event) => event.stopPropagation()}
+                          onKeyDown={(event) => {
+                            event.stopPropagation();
+
+                            if (event.key === "Enter") {
+                              event.preventDefault();
+                              commitLayerRename(layer.id);
+                            }
+
+                            if (event.key === "Escape") {
+                              event.preventDefault();
+                              cancelLayerRename();
+                            }
+                          }}
+                        />
+                      ) : (
+                        <button
+                          aria-pressed={isActiveLayer}
+                          className="h-6 min-w-0 truncate px-2 text-left text-xs font-black"
+                          title={layer.name + " - double click or press F2 to rename"}
+                          type="button"
+                          onClick={() => selectLayer(layer.id)}
+                          onDoubleClick={(event) => {
+                            event.preventDefault();
+                            beginRenameLayer(layer.id);
+                          }}
+                        >
+                          {layer.name}
+                        </button>
+                      )}
+                      <button
+                        aria-label={"Move " + layer.name + " up"}
+                        className="h-6 w-6 border border-[#8d98a5] bg-white text-[10px] font-black transition hover:bg-[#eef2f6] disabled:cursor-not-allowed disabled:opacity-35"
+                        disabled={index === 0}
+                        type="button"
+                        onClick={() => handleMoveLayer(layer.id, -1)}
+                      >
+                        ^
+                      </button>
+                      <button
+                        aria-label={"Move " + layer.name + " down"}
+                        className="h-6 w-6 border border-[#8d98a5] bg-white text-[10px] font-black transition hover:bg-[#eef2f6] disabled:cursor-not-allowed disabled:opacity-35"
+                        disabled={index === layers.length - 1}
+                        type="button"
+                        onClick={() => handleMoveLayer(layer.id, 1)}
+                      >
+                        v
+                      </button>
+                      <button
+                        aria-label={"Delete " + layer.name}
+                        className="h-6 w-6 border border-[#8d98a5] bg-white text-xs font-black transition hover:bg-[#f8d7dc] disabled:cursor-not-allowed disabled:opacity-35"
+                        disabled={layers.length <= 1}
+                        type="button"
+                        onClick={() => handleDeleteLayer(layer.id)}
+                      >
+                        x
+                      </button>
+                    </div>
+
+                    {timelineFrames.map((frame) => {
+                      const isActiveFrame = frame.id === activeFrameId;
+                      const isActiveCell = isActiveLayer && isActiveFrame;
+
+                      return (
+                        <button
+                          aria-label={layer.name + " " + frame.label}
+                          aria-pressed={isActiveCell}
+                          className={
+                            "h-8 border-b border-r border-[#8d98a5] text-[10px] font-black transition " +
+                            (isActiveCell
+                              ? "bg-[#1c1f23] text-white"
+                              : isActiveFrame
+                                ? "bg-[#c3cad2] text-[#1c1f23] hover:bg-[#b4bec8]"
+                                : "bg-white text-[#68717c] hover:bg-[#e7ebef]")
+                          }
+                          key={frame.id}
+                          type="button"
+                          onClick={() => {
+                            handleSelectFrame(frame.id);
+                            selectLayer(layer.id);
+                          }}
+                          onContextMenu={(event) => openFrameContextMenu(frame.id, event)}
+                        >
+                          {isActiveCell ? "*" : ""}
+                        </button>
+                      );
+                    })}
+                  </Fragment>
+                );
+              })}
+            </div>
+          </div>
+        </section>
+
+        {layerContextMenu ? (
+          <div
+            className="fixed z-50 w-[150px] border-2 border-[#1c1f23] bg-white p-1 shadow-lg"
+            style={{ left: layerContextMenu.x, top: layerContextMenu.y }}
+            onPointerDown={(event) => event.stopPropagation()}
+          >
+            <button
+              className="h-8 w-full px-2 text-left text-xs font-black transition hover:bg-[#eef2f6]"
+              type="button"
+              onClick={() => {
+                setLayerPropertyLayerId(layerContextMenu.id);
+                closeFloatingMenus();
+              }}
+            >
+              Property
+            </button>
+            <button
+              className="h-8 w-full px-2 text-left text-xs font-black transition hover:bg-[#eef2f6]"
+              type="button"
+              onClick={() => {
+                beginRenameLayer(layerContextMenu.id);
+                closeFloatingMenus();
+              }}
+            >
+              Rename
+            </button>
+          </div>
+        ) : null}
+
+        {frameContextMenu ? (
+          <div
+            className="fixed z-50 w-[150px] border-2 border-[#1c1f23] bg-white p-1 shadow-lg"
+            style={{ left: frameContextMenu.x, top: frameContextMenu.y }}
+            onPointerDown={(event) => event.stopPropagation()}
+          >
+            <button
+              className="h-8 w-full px-2 text-left text-xs font-black transition hover:bg-[#eef2f6]"
+              type="button"
+              onClick={() => {
+                setFramePropertyFrameId(frameContextMenu.id);
+                closeFloatingMenus();
+              }}
+            >
+              Property
+            </button>
+          </div>
+        ) : null}
+
+        {propertyLayer ? (
+          <div className="fixed inset-0 z-40 flex items-center justify-center bg-[#1c1f23]/20 p-4" onPointerDown={() => setLayerPropertyLayerId(null)}>
+            <div
+              className="w-full max-w-[320px] border-2 border-[#1c1f23] bg-white p-3 shadow-xl"
+              onPointerDown={(event) => event.stopPropagation()}
+            >
+              <div className="flex items-center justify-between gap-2 border-b border-[#d8dee5] pb-2">
+                <h2 className="text-sm font-black text-[#1c1f23]">Layer Property</h2>
+                <button
+                  aria-label="Close layer property"
+                  className="h-7 w-7 border border-[#8d98a5] bg-white text-xs font-black transition hover:bg-[#eef2f6]"
+                  type="button"
+                  onClick={() => setLayerPropertyLayerId(null)}
+                >
+                  x
+                </button>
+              </div>
+              <div className="mt-3 grid gap-3">
+                <label className="grid gap-1 text-[11px] font-black uppercase tracking-wide text-[#68717c]">
+                  Blend
+                  <select
+                    aria-label="Layer blend mode"
+                    className="h-9 border border-[#8d98a5] bg-white px-2 text-xs font-black normal-case text-[#1c1f23] outline-none focus:ring-2 focus:ring-[#0f8b8d]"
+                    value={propertyLayer.blendMode}
+                    onChange={(event) => handleSetLayerBlendMode(propertyLayer.id, event.target.value as LayerBlendMode)}
+                  >
+                    {LAYER_BLEND_MODE_OPTIONS.map((option) => (
+                      <option key={option.id} value={option.id}>
+                        {option.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="grid gap-1 text-[11px] font-black uppercase tracking-wide text-[#68717c]">
+                  Transparency
+                  <div className="flex h-9 items-center gap-2 border border-[#8d98a5] bg-white px-2">
+                    <input
+                      aria-label="Layer transparency"
+                      className="min-w-0 flex-1 accent-[#0f8b8d]"
+                      max={100}
+                      min={0}
+                      type="range"
+                      value={propertyLayerTransparency}
+                      onChange={(event) => handleSetLayerTransparency(propertyLayer.id, Number(event.target.value))}
+                    />
+                    <span className="w-10 text-right font-mono text-xs text-[#1c1f23]">{propertyLayerTransparency}%</span>
+                  </div>
+                </label>
+              </div>
+            </div>
+          </div>
+        ) : null}
+
+        {propertyFrame ? (
+          <div className="fixed inset-0 z-40 flex items-center justify-center bg-[#1c1f23]/20 p-4" onPointerDown={() => setFramePropertyFrameId(null)}>
+            <div
+              className="w-full max-w-[320px] border-2 border-[#1c1f23] bg-white p-3 shadow-xl"
+              onPointerDown={(event) => event.stopPropagation()}
+            >
+              <div className="flex items-center justify-between gap-2 border-b border-[#d8dee5] pb-2">
+                <h2 className="text-sm font-black text-[#1c1f23]">Frame Property</h2>
+                <button
+                  aria-label="Close frame property"
+                  className="h-7 w-7 border border-[#8d98a5] bg-white text-xs font-black transition hover:bg-[#eef2f6]"
+                  type="button"
+                  onClick={() => setFramePropertyFrameId(null)}
+                >
+                  x
+                </button>
+              </div>
+              <div className="mt-3 grid gap-3">
+                <label className="grid gap-1 text-[11px] font-black uppercase tracking-wide text-[#68717c]">
+                  Name
+                  <input
+                    aria-label="Frame name"
+                    className="h-9 border border-[#8d98a5] bg-white px-2 text-xs font-black text-[#1c1f23] outline-none focus:ring-2 focus:ring-[#0f8b8d]"
+                    maxLength={24}
+                    value={propertyFrame.label}
+                    onChange={(event) => handleSetFrameLabel(propertyFrame.id, event.target.value)}
+                  />
+                </label>
+                <label className="grid gap-1 text-[11px] font-black uppercase tracking-wide text-[#68717c]">
+                  Duration
+                  <div className="flex h-9 items-center gap-2 border border-[#8d98a5] bg-white px-2">
+                    <input
+                      aria-label="Frame duration"
+                      className="min-w-0 flex-1 bg-transparent font-mono text-xs font-black text-[#1c1f23] outline-none"
+                      max={2000}
+                      min={20}
+                      step={10}
+                      type="number"
+                      value={propertyFrame.durationMs}
+                      onChange={(event) => handleSetFrameDuration(propertyFrame.id, Number(event.target.value))}
+                    />
+                    <span className="font-mono text-xs font-black text-[#68717c]">ms</span>
+                  </div>
+                </label>
+              </div>
+            </div>
+          </div>
+        ) : null}
       </div>
     </main>
   );
