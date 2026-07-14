@@ -44,13 +44,13 @@ Required environment variables:
 
 ```env
 NEXT_PUBLIC_SUPABASE_URL=
-NEXT_PUBLIC_SUPABASE_ANON_KEY=
-SUPABASE_SERVICE_ROLE_KEY=
+NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY=
+SUPABASE_SECRET_KEY=
 ROOM_SECRET=
 CLEANUP_SECRET=
 ```
 
-`SUPABASE_SERVICE_ROLE_KEY`, `ROOM_SECRET`, and `CLEANUP_SECRET` must stay server-only.
+`SUPABASE_SECRET_KEY`, `ROOM_SECRET`, and `CLEANUP_SECRET` must stay server-only.
 
 ## Data Model
 
@@ -65,12 +65,19 @@ Replace the current auth/owner-based schema with login-free room tables.
   - `canvas_size`: 16, 32, 64, 128, or 256
   - `created_at`, `updated_at`, `last_active_at`, `empty_since_at`, `deleted_at`
 
+- `room_layers`
+  - `room_id`
+  - `id`: client-visible layer ID
+  - `name`, `sort_order`, `visible`
+  - `blend_mode`, `opacity`
+
 - `room_pixels`
   - `room_id`
+  - `layer_id`
   - `x`, `y`
-  - `color`: hex color; no row means transparent
+  - `color`: hex color with optional alpha; no row means transparent
   - `updated_at`
-  - Primary key: `(room_id, x, y)`
+  - Primary key: `(room_id, layer_id, x, y)`
 
 - `room_participants`
   - `room_id`

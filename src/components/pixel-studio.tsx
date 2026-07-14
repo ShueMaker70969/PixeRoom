@@ -27,6 +27,7 @@ import {
   getPixelCount,
   getUserColor,
   inferCanvasSizeFromPixelCount,
+  isCanvasSize,
   isInsideBoard,
   makeRoomId,
   safeCanvasSize,
@@ -74,6 +75,7 @@ type HistoryOperation = {
 type BatchPayload = {
   changes: PixelChange[];
   clientId: string;
+  senderId: string;
   userName: string;
   operation: string;
   at: number;
@@ -85,6 +87,7 @@ type SnapshotPayload = {
   activeLayerId?: string;
   pixels?: PixelColor[];
   clientId: string;
+  senderId: string;
   at: number;
 };
 
@@ -92,6 +95,7 @@ type LayersPayload = {
   canvasSize: CanvasSize;
   layers: PixelLayer[];
   clientId: string;
+  senderId: string;
   operation: string;
   at: number;
 };
@@ -100,6 +104,7 @@ type CursorPayload = {
   x: number;
   y: number;
   clientId: string;
+  senderId: string;
   userName: string;
   color: string;
   at: number;
@@ -118,6 +123,33 @@ type Peer = {
 };
 
 type ConnectionState = "offline" | "connecting" | "online" | "error";
+type RoomAccessMode = "link" | "password";
+
+type RoomSession = {
+  roomId: string;
+  channelSecret: string;
+  accessMode: RoomAccessMode;
+  roomPassword: string | null;
+  sessionToken: string;
+  participantId: string;
+};
+
+type RoomApiResult = {
+  room: {
+    id: string;
+    channelSecret: string;
+    accessMode: RoomAccessMode;
+    password: string | null;
+    maxParticipants: number;
+    snapshot: unknown;
+  };
+  participant: {
+    id: string;
+    displayName: string;
+    userColor: string;
+    sessionToken: string;
+  };
+};
 
 type PixelLayer = {
   id: string;
@@ -157,6 +189,9 @@ const STORAGE_PALETTE = "pixel-room:palette";
 const STORAGE_ZOOM = "pixel-room:zoom";
 const STORAGE_EXPORT_SCALE = "pixel-room:export-scale";
 const STORAGE_BRUSH_SIZE = "pixel-room:brush-size";
+const STORAGE_ROOM_SESSION = "pixel-room:server-session";
+const HEARTBEAT_INTERVAL_MS = 25_000;
+const PIXEL_PERSIST_DEBOUNCE_MS = 60;
 const PROJECT_FILE_VERSION = 2;
 const LEGACY_PROJECT_FILE_VERSION = 1;
 const MIN_ZOOM = 0.25;
@@ -778,14 +813,14 @@ function getInitialClientId() {
     return "server";
   }
 
-  const existing = window.localStorage.getItem(STORAGE_CLIENT_ID);
+  const existing = window.sessionStorage.getItem(STORAGE_CLIENT_ID);
 
   if (existing) {
     return existing;
   }
 
   const next = globalThis.crypto?.randomUUID?.() ?? makeRoomId();
-  window.localStorage.setItem(STORAGE_CLIENT_ID, next);
+  window.sessionStorage.setItem(STORAGE_CLIENT_ID, next);
   return next;
 }
 
@@ -1515,6 +1550,111 @@ function parseProjectFile(value: unknown): StoredRoomState | null {
   return normalizeRoomState(canvasSize, layers, candidate.activeLayerId);
 }
 
+function isObjectRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function readStoredRoomSession(roomId: string): RoomSession | null {
+  if (typeof window === "undefined") {
+    return null;
+  }
+
+  try {
+    const value: unknown = JSON.parse(
+      window.sessionStorage.getItem(STORAGE_ROOM_SESSION) ?? "null",
+    );
+
+    if (!isObjectRecord(value) || value.roomId !== roomId) {
+      return null;
+    }
+
+    if (
+      typeof value.channelSecret !== "string" ||
+      value.channelSecret.length < 32 ||
+      (value.accessMode !== "link" && value.accessMode !== "password") ||
+      (value.roomPassword !== null && typeof value.roomPassword !== "string") ||
+      typeof value.sessionToken !== "string" ||
+      typeof value.participantId !== "string"
+    ) {
+      return null;
+    }
+
+    return value as RoomSession;
+  } catch {
+    return null;
+  }
+}
+
+function parseRoomApiSnapshot(value: unknown): StoredRoomState | null {
+  if (!isObjectRecord(value) || !isCanvasSize(value.canvasSize) || !Array.isArray(value.layers)) {
+    return null;
+  }
+
+  const canvasSize = value.canvasSize;
+  const usedIds = new Set<string>();
+  const layers: PixelLayer[] = [];
+
+  for (const [index, item] of value.layers.entries()) {
+    if (!isObjectRecord(item)) {
+      return null;
+    }
+
+    const pixels = parsePixelMap(item.pixels, canvasSize);
+
+    if (!pixels) {
+      return null;
+    }
+
+    layers.push({
+      id: sanitizeLayerId(item.id, "layer-" + (index + 1), usedIds),
+      name: sanitizeLayerName(item.name, index),
+      visible: item.visible !== false,
+      pixels,
+    });
+  }
+
+  if (layers.length === 0) {
+    return null;
+  }
+
+  return normalizeRoomState(canvasSize, layers, value.activeLayerId);
+}
+
+async function requestRoomApi(url: string, init: RequestInit) {
+  const response = await fetch(url, init);
+  const value: unknown = await response.json().catch(() => null);
+
+  if (!response.ok) {
+    const message =
+      isObjectRecord(value) &&
+      isObjectRecord(value.error) &&
+      typeof value.error.message === "string"
+        ? value.error.message
+        : "The room request failed.";
+
+    throw new Error(message);
+  }
+
+  if (
+    !isObjectRecord(value) ||
+    !isObjectRecord(value.room) ||
+    !isObjectRecord(value.participant) ||
+    typeof value.room.id !== "string" ||
+    typeof value.room.channelSecret !== "string" ||
+    (value.room.accessMode !== "link" && value.room.accessMode !== "password") ||
+    (value.room.password !== null && typeof value.room.password !== "string") ||
+    typeof value.room.maxParticipants !== "number" ||
+    typeof value.participant.id !== "string" ||
+    typeof value.participant.displayName !== "string" ||
+    typeof value.participant.userColor !== "string" ||
+    typeof value.participant.sessionToken !== "string"
+  ) {
+    throw new Error("The room server returned an invalid response.");
+  }
+
+  return value as RoomApiResult;
+}
+
 function downloadBlob(fileName: string, blob: Blob) {
   const link = document.createElement("a");
   const url = URL.createObjectURL(blob);
@@ -1530,6 +1670,15 @@ export default function PixelStudio() {
   const [initialRoomState] = useState(() => readStoredRoomState(initialRoomId));
   const [activeRoomId, setActiveRoomId] = useState(initialRoomId);
   const [roomInput, setRoomInput] = useState(initialRoomId);
+  const [roomSession, setRoomSession] = useState<RoomSession | null>(() =>
+    readStoredRoomSession(initialRoomId),
+  );
+  const [roomAccessMode, setRoomAccessMode] = useState<RoomAccessMode>(
+    roomSession?.accessMode ?? "link",
+  );
+  const [roomPassword, setRoomPassword] = useState(
+    roomSession?.roomPassword ?? "",
+  );
   const [canvasSize, setCanvasSize] = useState<CanvasSize>(initialRoomState.canvasSize);
   const [newRoomCanvasSize, setNewRoomCanvasSize] = useState<CanvasSize>(DEFAULT_CANVAS_SIZE);
   const [layers, setLayers] = useState<PixelLayer[]>(initialRoomState.layers);
@@ -1563,16 +1712,19 @@ export default function PixelStudio() {
   const [peers, setPeers] = useState<Peer[]>([]);
   const [remoteCursors, setRemoteCursors] = useState<Record<string, CursorPayload>>({});
   const [connectionState, setConnectionState] = useState<ConnectionState>(() =>
-    hasSupabaseEnv() ? "connecting" : "offline",
+    roomSession && hasSupabaseEnv() ? "connecting" : "offline",
   );
   const [copyLabel, setCopyLabel] = useState("コピー");
   const [fileStatus, setFileStatus] = useState("");
+  const [roomStatus, setRoomStatus] = useState("");
+  const [isRoomBusy, setIsRoomBusy] = useState(false);
 
   const canvasViewportRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const toolMenuRef = useRef<HTMLDivElement | null>(null);
   const channelRef = useRef<RealtimeChannel | null>(null);
+  const realtimeSenderIdRef = useRef("");
   const canvasSizeRef = useRef(canvasSize);
   const layersRef = useRef(layers);
   const activeLayerIdRef = useRef(activeLayerId);
@@ -1605,6 +1757,11 @@ export default function PixelStudio() {
     ratioY: number;
   } | null>(null);
   const lastCursorSentRef = useRef(0);
+  const roomSessionRef = useRef<RoomSession | null>(roomSession);
+  const pendingPixelChangesRef = useRef<Map<string, PixelChange>>(new Map());
+  const pixelPersistTimerRef = useRef<number | null>(null);
+  const pixelPersistInFlightRef = useRef(false);
+  const flushPixelChangesRef = useRef<() => void>(() => {});
 
   const userColor = useMemo(() => getUserColor(clientId), [clientId]);
   const displayName = userName.trim() || "Guest " + clientId.slice(0, 4);
@@ -1877,12 +2034,153 @@ export default function PixelStudio() {
       payload,
     });
   }, []);
+  const flushPendingPixelChanges = useCallback(async () => {
+    if (pixelPersistInFlightRef.current) {
+      return;
+    }
+
+    const session = roomSessionRef.current;
+
+    if (!session || pendingPixelChangesRef.current.size === 0) {
+      return;
+    }
+
+    const changes = [...pendingPixelChangesRef.current.values()];
+    pendingPixelChangesRef.current.clear();
+    pixelPersistInFlightRef.current = true;
+    let retryDelay = PIXEL_PERSIST_DEBOUNCE_MS;
+
+    try {
+      const response = await fetch(
+        "/api/rooms/" + encodeURIComponent(session.roomId) + "/changes",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            participantId: session.participantId,
+            sessionToken: session.sessionToken,
+            changes,
+          }),
+        },
+      );
+
+      if (!response.ok) {
+        throw new Error("Pixel persistence failed.");
+      }
+    } catch {
+      retryDelay = 1_000;
+      if (roomSessionRef.current?.sessionToken === session.sessionToken) {
+        changes.forEach((change) => {
+          const key =
+            (change.layerId ?? "layer-1") + ":" + change.x + ":" + change.y;
+
+          if (!pendingPixelChangesRef.current.has(key)) {
+            pendingPixelChangesRef.current.set(key, change);
+          }
+        });
+        setFileStatus("Changes are waiting to be saved.");
+      }
+    } finally {
+      pixelPersistInFlightRef.current = false;
+
+      if (pendingPixelChangesRef.current.size > 0) {
+        pixelPersistTimerRef.current = window.setTimeout(() => {
+          pixelPersistTimerRef.current = null;
+          flushPixelChangesRef.current();
+        }, retryDelay);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    flushPixelChangesRef.current = () => {
+      void flushPendingPixelChanges();
+    };
+
+    return () => {
+      if (pixelPersistTimerRef.current) {
+        window.clearTimeout(pixelPersistTimerRef.current);
+      }
+    };
+  }, [flushPendingPixelChanges]);
+
+  const queuePixelPersistence = useCallback((changes: PixelChange[]) => {
+    if (!roomSessionRef.current || changes.length === 0) {
+      return;
+    }
+
+    changes.forEach((change) => {
+      const key =
+        (change.layerId ?? "layer-1") + ":" + change.x + ":" + change.y;
+      pendingPixelChangesRef.current.set(key, change);
+    });
+
+    if (pixelPersistTimerRef.current || pixelPersistInFlightRef.current) {
+      return;
+    }
+
+    pixelPersistTimerRef.current = window.setTimeout(() => {
+      pixelPersistTimerRef.current = null;
+      flushPixelChangesRef.current();
+    }, PIXEL_PERSIST_DEBOUNCE_MS);
+  }, []);
+
+  const publishPixelBatch = useCallback(
+    (changes: PixelChange[], operation: string) => {
+      if (changes.length === 0) {
+        return;
+      }
+
+      sendRealtime("batch", {
+        changes,
+        clientId,
+        senderId: realtimeSenderIdRef.current,
+        userName: displayName,
+        operation,
+        at: Date.now(),
+      } satisfies BatchPayload);
+      queuePixelPersistence(changes);
+    },
+    [clientId, displayName, queuePixelPersistence, sendRealtime],
+  );
+
+  const persistLayers = useCallback((nextLayers: PixelLayer[]) => {
+    const session = roomSessionRef.current;
+
+    if (!session) {
+      return;
+    }
+
+    void fetch(
+      "/api/rooms/" + encodeURIComponent(session.roomId) + "/layers",
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          participantId: session.participantId,
+          sessionToken: session.sessionToken,
+          layers: nextLayers.map((layer) => ({
+            id: layer.id,
+            name: layer.name,
+            visible: layer.visible,
+          })),
+        }),
+      },
+    ).then((response) => {
+      if (!response.ok) {
+        setFileStatus("Layer changes could not be saved.");
+      }
+    }).catch(() => {
+      setFileStatus("Layer changes could not be saved.");
+    });
+  }, []);
   const broadcastLayers = useCallback(
     (nextLayers: PixelLayer[], operation: string) => {
       sendRealtime("layers", {
         canvasSize: canvasSizeRef.current,
         layers: nextLayers,
         clientId,
+        senderId: realtimeSenderIdRef.current,
         operation,
         at: Date.now(),
       } satisfies LayersPayload);
@@ -2032,18 +2330,12 @@ export default function PixelStudio() {
       }
 
       if (options.broadcast !== false) {
-        sendRealtime("batch", {
-          changes: batchChanges,
-          clientId,
-          userName: displayName,
-          operation: options.operation ?? activeTool,
-          at: Date.now(),
-        } satisfies BatchPayload);
+        publishPixelBatch(batchChanges, options.operation ?? activeTool);
       }
 
       return changes;
     },
-    [activeTool, clientId, displayName, pushHistory, replacePixels, sendRealtime],
+    [activeTool, publishPixelBatch, pushHistory, replacePixels],
   );
 
   const commitTransformedCells = useCallback(
@@ -2106,18 +2398,12 @@ export default function PixelStudio() {
       }
 
       if (options.broadcast !== false) {
-        sendRealtime("batch", {
-          changes: batchChanges,
-          clientId,
-          userName: displayName,
-          operation: options.operation ?? "transform",
-          at: Date.now(),
-        } satisfies BatchPayload);
+        publishPixelBatch(batchChanges, options.operation ?? "transform");
       }
 
       return changes;
     },
-    [clientId, displayName, pushHistory, replacePixels, sendRealtime],
+    [publishPixelBatch, pushHistory, replacePixels],
   );
 
   const recordStrokeChanges = useCallback((changes: HistoryChange[]) => {
@@ -2319,14 +2605,16 @@ export default function PixelStudio() {
 
     replacePixels(next);
     pushHistory(changes, { before: moveState.sourceIndices, after: movedSelection });
-    sendRealtime("batch", {
-      changes: changes.map((change) => ({ layerId: change.layerId, x: change.x, y: change.y, color: change.after })),
-      clientId,
-      userName: displayName,
-      operation: "selection-move",
-      at: Date.now(),
-    } satisfies BatchPayload);
-  }, [clientId, displayName, pushHistory, replacePixels, replaceSelectionIndices, sendRealtime]);
+    publishPixelBatch(
+      changes.map((change) => ({
+        layerId: change.layerId,
+        x: change.x,
+        y: change.y,
+        color: change.after,
+      })),
+      "selection-move",
+    );
+  }, [publishPixelBatch, pushHistory, replacePixels, replaceSelectionIndices]);
   const handleUndo = useCallback(() => {
     const operation = historyRef.current[historyRef.current.length - 1];
 
@@ -2391,15 +2679,9 @@ export default function PixelStudio() {
     }
 
     if (reverted.length > 0) {
-      sendRealtime("batch", {
-        changes: reverted,
-        clientId,
-        userName: displayName,
-        operation: "undo",
-        at: Date.now(),
-      } satisfies BatchPayload);
+      publishPixelBatch(reverted, "undo");
     }
-  }, [clientId, displayName, replaceLayers, replaceSelectionIndices, sendRealtime]);
+  }, [publishPixelBatch, replaceLayers, replaceSelectionIndices]);
 
   const handleRedo = useCallback(() => {
     const operation = redoHistoryRef.current[redoHistoryRef.current.length - 1];
@@ -2464,15 +2746,9 @@ export default function PixelStudio() {
     }
 
     if (applied.length > 0) {
-      sendRealtime("batch", {
-        changes: applied,
-        clientId,
-        userName: displayName,
-        operation: "redo",
-        at: Date.now(),
-      } satisfies BatchPayload);
+      publishPixelBatch(applied, "redo");
     }
-  }, [clientId, displayName, replaceLayers, replaceSelectionIndices, sendRealtime]);
+  }, [publishPixelBatch, replaceLayers, replaceSelectionIndices]);
 
   useEffect(() => {
     pixelsRef.current = pixels;
@@ -2495,6 +2771,108 @@ export default function PixelStudio() {
     userNameRef.current = userName;
   }, [userName]);
 
+  useEffect(() => {
+    roomSessionRef.current = roomSession;
+    pendingPixelChangesRef.current.clear();
+
+    if (pixelPersistTimerRef.current) {
+      window.clearTimeout(pixelPersistTimerRef.current);
+      pixelPersistTimerRef.current = null;
+    }
+
+    if (roomSession) {
+      window.sessionStorage.setItem(
+        STORAGE_ROOM_SESSION,
+        JSON.stringify(roomSession),
+      );
+    } else {
+      window.sessionStorage.removeItem(STORAGE_ROOM_SESSION);
+    }
+  }, [roomSession]);
+
+  useEffect(() => {
+    if (!roomSession) {
+      return;
+    }
+
+    let active = true;
+
+    const sendHeartbeat = async () => {
+      try {
+        const response = await fetch(
+          "/api/rooms/" + encodeURIComponent(roomSession.roomId) + "/heartbeat",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              participantId: roomSession.participantId,
+              sessionToken: roomSession.sessionToken,
+            }),
+          },
+        );
+
+        if (response.ok || !active) {
+          return;
+        }
+
+        if ([401, 404, 410].includes(response.status)) {
+          setConnectionState("error");
+          setRoomSession(null);
+          setRoomStatus("Room session expired. Join the room again.");
+          return;
+        }
+
+        setRoomStatus("The room heartbeat could not be sent.");
+      } catch {
+        if (active) {
+          setRoomStatus("The room heartbeat could not be sent.");
+        }
+      }
+    };
+
+    void sendHeartbeat();
+
+    const intervalId = window.setInterval(
+      () => void sendHeartbeat(),
+      HEARTBEAT_INTERVAL_MS,
+    );
+
+    return () => {
+      active = false;
+      window.clearInterval(intervalId);
+    };
+  }, [roomSession]);
+  useEffect(() => {
+    if (!roomSession) {
+      return;
+    }
+
+    const timeoutId = window.setTimeout(() => {
+      void fetch(
+        "/api/rooms/" +
+          encodeURIComponent(roomSession.roomId) +
+          "/participants/me",
+        {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            participantId: roomSession.participantId,
+            sessionToken: roomSession.sessionToken,
+            displayName,
+            userColor,
+          }),
+        },
+      ).then((response) => {
+        if (!response.ok) {
+          setRoomStatus("User settings could not be saved.");
+        }
+      }).catch(() => {
+        setRoomStatus("User settings could not be saved.");
+      });
+    }, 500);
+
+    return () => window.clearTimeout(timeoutId);
+  }, [displayName, roomSession, userColor]);
   useEffect(() => {
     if (typeof window === "undefined") {
       return;
@@ -2597,11 +2975,14 @@ export default function PixelStudio() {
   useEffect(() => {
     const supabase = getSupabaseBrowserClient();
 
-    if (!supabase) {
+    if (!supabase || !roomSession) {
       return;
     }
+    const senderId = globalThis.crypto?.randomUUID?.() ?? makeRoomId();
+    realtimeSenderIdRef.current = senderId;
 
-    const channel = supabase.channel("room:" + activeRoomId, {
+
+    const channel = supabase.channel("room:" + roomSession.channelSecret, {
       config: {
         broadcast: { self: false },
         presence: { key: clientId },
@@ -2636,7 +3017,7 @@ export default function PixelStudio() {
       .on("broadcast", { event: "batch" }, (message) => {
         const payload = message.payload as BatchPayload;
 
-        if (payload.clientId === clientId || !Array.isArray(payload.changes)) {
+        if (payload.senderId === senderId || !Array.isArray(payload.changes)) {
           return;
         }
 
@@ -2645,7 +3026,7 @@ export default function PixelStudio() {
       .on("broadcast", { event: "snapshot" }, (message) => {
         const payload = message.payload as SnapshotPayload;
 
-        if (payload.clientId === clientId) {
+        if (payload.senderId === senderId) {
           return;
         }
 
@@ -2670,16 +3051,16 @@ export default function PixelStudio() {
       .on("broadcast", { event: "layers" }, (message) => {
         const payload = message.payload as LayersPayload;
 
-        if (payload.clientId === clientId || !Array.isArray(payload.layers)) {
+        if (payload.senderId === senderId || !Array.isArray(payload.layers)) {
           return;
         }
 
         applyRemoteLayers(payload);
       })
       .on("broadcast", { event: "snapshot-request" }, (message) => {
-        const payload = message.payload as { clientId?: string };
+        const payload = message.payload as { clientId?: string; senderId?: string };
 
-        if (payload.clientId === clientId) {
+        if (payload.senderId === senderId) {
           return;
         }
 
@@ -2691,6 +3072,7 @@ export default function PixelStudio() {
             layers: layersRef.current,
             activeLayerId: activeLayerIdRef.current,
             clientId,
+            senderId,
             at: Date.now(),
           } satisfies SnapshotPayload,
         });
@@ -2698,7 +3080,7 @@ export default function PixelStudio() {
       .on("broadcast", { event: "cursor" }, (message) => {
         const payload = message.payload as CursorPayload;
 
-        if (payload.clientId === clientId) {
+        if (payload.senderId === senderId) {
           return;
         }
 
@@ -2723,7 +3105,7 @@ export default function PixelStudio() {
           void channel.send({
             type: "broadcast",
             event: "snapshot-request",
-            payload: { clientId, at: Date.now() },
+            payload: { clientId, senderId, at: Date.now() },
           });
         }
 
@@ -2736,10 +3118,13 @@ export default function PixelStudio() {
 
     return () => {
       channelRef.current = null;
+      if (realtimeSenderIdRef.current === senderId) {
+        realtimeSenderIdRef.current = "";
+      }
       void channel.untrack();
       void supabase.removeChannel(channel);
     };
-  }, [activeRoomId, applyRemoteChanges, applyRemoteLayers, clientId, replaceRoomState, resetHistory, userColor]);
+  }, [applyRemoteChanges, applyRemoteLayers, clientId, replaceRoomState, resetHistory, roomSession, userColor]);
 
   useEffect(() => {
     if (connectionState !== "online" || !channelRef.current) {
@@ -2928,6 +3313,7 @@ export default function PixelStudio() {
         x,
         y,
         clientId,
+        senderId: realtimeSenderIdRef.current,
         userName: displayName,
         color: userColor,
         at: now,
@@ -3357,33 +3743,113 @@ export default function PixelStudio() {
     finalizePolygonLasso();
   };
 
-  const handleJoinRoom = (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    const nextRoom = safeRoomId(roomInput);
-    const roomState = readStoredRoomState(nextRoom);
-    setConnectionState(supabaseReady ? "connecting" : "offline");
-    setRoomInput(nextRoom);
-    setActiveRoomId(nextRoom);
-    replaceRoomState(roomState.canvasSize, roomState.layers, roomState.activeLayerId);
+  const activateRoomResult = (result: RoomApiResult, statusMessage: string) => {
+    const roomState = parseRoomApiSnapshot(result.room.snapshot);
+
+    if (!roomState) {
+      throw new Error("The room snapshot could not be read.");
+    }
+
+    const session: RoomSession = {
+      roomId: result.room.id,
+      channelSecret: result.room.channelSecret,
+      accessMode: result.room.accessMode,
+      roomPassword: result.room.password,
+      sessionToken: result.participant.sessionToken,
+      participantId: result.participant.id,
+    };
+
+    setRoomSession(session);
+    setRoomInput(result.room.id);
+    setActiveRoomId(result.room.id);
+    setRoomAccessMode(result.room.accessMode);
+    setRoomPassword(result.room.password ?? "");
+    setNewRoomCanvasSize(roomState.canvasSize);
+    setUserName(result.participant.displayName);
+    replaceRoomState(
+      roomState.canvasSize,
+      roomState.layers,
+      roomState.activeLayerId,
+    );
     resetHistory();
     setRemoteCursors({});
     setHoverCell(null);
     setPreviewCells([]);
     setFileStatus("");
+    setRoomStatus(statusMessage);
+    setConnectionState(supabaseReady ? "connecting" : "offline");
+  };
+
+  const createServerRoom = async (project?: StoredRoomState) => {
+    setIsRoomBusy(true);
+    setRoomStatus("");
+
+    try {
+      const result = await requestRoomApi("/api/rooms", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          participantId: clientId,
+          displayName,
+          userColor,
+          canvasSize: project?.canvasSize ?? newRoomCanvasSize,
+          accessMode: roomAccessMode,
+          password: roomAccessMode === "password" ? roomPassword : undefined,
+          layers: project?.layers.map((layer) => ({
+            id: layer.id,
+            name: layer.name,
+            visible: layer.visible,
+            pixels: serializePixels(layer.pixels),
+          })),
+        }),
+      });
+
+      activateRoomResult(result, "Room created.");
+      return true;
+    } catch (error) {
+      setRoomStatus(
+        error instanceof Error ? error.message : "The room could not be created.",
+      );
+      return false;
+    } finally {
+      setIsRoomBusy(false);
+    }
+  };
+
+  const handleJoinRoom = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const nextRoom = roomInput.trim().toLowerCase();
+
+    setIsRoomBusy(true);
+    setRoomStatus("");
+
+    try {
+      const result = await requestRoomApi(
+        "/api/rooms/" + encodeURIComponent(nextRoom) + "/join",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            participantId: clientId,
+            displayName,
+            userColor,
+            password: roomPassword,
+          }),
+        },
+      );
+
+      activateRoomResult(result, "Joined room.");
+    } catch (error) {
+      setRoomStatus(
+        error instanceof Error ? error.message : "The room could not be joined.",
+      );
+    } finally {
+      setIsRoomBusy(false);
+    }
   };
 
   const handleCreateRoom = () => {
-    const nextRoom = makeRoomId();
-    const blankLayers = createDefaultLayers(newRoomCanvasSize);
-    setConnectionState(supabaseReady ? "connecting" : "offline");
-    setRoomInput(nextRoom);
-    setActiveRoomId(nextRoom);
-    replaceRoomState(newRoomCanvasSize, blankLayers);
-    resetHistory();
-    setRemoteCursors({});
-    setHoverCell(null);
-    setPreviewCells([]);
-    setFileStatus("");
+    void createServerRoom();
   };
 
   const handleSelectedColorAlphaChange = (alpha: number) => {
@@ -3462,6 +3928,7 @@ export default function PixelStudio() {
 
     replaceLayers(nextLayers, nextLayer.id);
     broadcastLayers(nextLayers, "add-layer");
+    persistLayers(nextLayers);
   };
 
   const handleToggleLayerVisibility = (layerId: string) => {
@@ -3471,6 +3938,7 @@ export default function PixelStudio() {
 
     replaceLayers(nextLayers, activeLayerIdRef.current);
     broadcastLayers(nextLayers, "toggle-layer");
+    persistLayers(nextLayers);
   };
 
   const handleMoveLayer = (layerId: string, direction: -1 | 1) => {
@@ -3487,6 +3955,7 @@ export default function PixelStudio() {
     nextLayers.splice(nextIndex, 0, layer);
     replaceLayers(nextLayers, activeLayerIdRef.current);
     broadcastLayers(nextLayers, "move-layer");
+    persistLayers(nextLayers);
   };
 
   const handleDeleteLayer = (layerId: string) => {
@@ -3511,6 +3980,7 @@ export default function PixelStudio() {
 
     resetHistory();
     broadcastLayers(nextLayers, "delete-layer");
+    persistLayers(nextLayers);
   };
   const handleExport = () => {
     const size = canvasSizeRef.current;
@@ -3567,17 +4037,11 @@ export default function PixelStudio() {
         return;
       }
 
-      const nextRoom = makeRoomId();
-      setConnectionState(supabaseReady ? "connecting" : "offline");
-      setRoomInput(nextRoom);
-      setActiveRoomId(nextRoom);
-      setNewRoomCanvasSize(project.canvasSize);
-      replaceRoomState(project.canvasSize, project.layers, project.activeLayerId);
-      resetHistory();
-      setRemoteCursors({});
-      setHoverCell(null);
-      setPreviewCells([]);
-      setFileStatus("作品ファイルから新しい部屋を作成しました");
+      const created = await createServerRoom(project);
+
+      if (created) {
+        setFileStatus("A new room was created from the project file.");
+      }
     } catch {
       setFileStatus("作品ファイルを読み込めませんでした");
     } finally {
@@ -3649,7 +4113,31 @@ export default function PixelStudio() {
                 />
               </label>
               <label className="flex flex-col gap-1 text-sm font-semibold">
-                作成サイズ
+                Room Access
+                <select
+                  className="h-11 rounded-md border border-[#cfd7df] bg-white px-3 text-base outline-none"
+                  disabled={isRoomBusy}
+                  value={roomAccessMode}
+                  onChange={(event) => setRoomAccessMode(event.target.value as RoomAccessMode)}
+                >
+                  <option value="link">Link Only</option>
+                  <option value="password">Password</option>
+                </select>
+              </label>
+              <label className="flex flex-col gap-1 text-sm font-semibold">
+                Room Password
+                <input
+                  className="h-11 rounded-md border border-[#cfd7df] px-3 text-base outline-none"
+                  disabled={isRoomBusy}
+                  maxLength={128}
+                  placeholder={roomAccessMode === "password" ? "Required when creating" : "Enter if the room requires it"}
+                  type="password"
+                  value={roomPassword}
+                  onChange={(event) => setRoomPassword(event.target.value)}
+                />
+              </label>
+              <label className="flex flex-col gap-1 text-sm font-semibold">
+                Canvas Size
                 <select
                   className="h-11 rounded-md border border-[#cfd7df] bg-white px-3 text-base outline-none"
                   value={newRoomCanvasSize}
@@ -3665,18 +4153,31 @@ export default function PixelStudio() {
               <div className="grid grid-cols-2 gap-2">
                 <button
                   className="h-11 rounded-md bg-[#1c1f23] px-3 font-bold text-white transition hover:bg-[#30363d]"
+                  disabled={isRoomBusy}
                   type="submit"
                 >
-                  入室
+                  {isRoomBusy ? "Working..." : "Join"}
                 </button>
                 <button
                   className="h-11 rounded-md border border-[#1c1f23] bg-white px-3 font-bold transition hover:bg-[#eef2f6]"
+                  disabled={isRoomBusy}
                   type="button"
                   onClick={handleCreateRoom}
                 >
-                  作成
+                  {isRoomBusy ? "Working..." : "Create"}
                 </button>
               </div>
+              {roomSession?.accessMode === "password" && roomSession.roomPassword ? (
+                <div className="border border-[#cfd7df] bg-[#eef2f6] px-3 py-2 text-xs">
+                  <span className="font-bold">Room Password: </span>
+                  <span className="font-mono">{roomSession.roomPassword}</span>
+                </div>
+              ) : null}
+              {roomStatus ? (
+                <p className="text-xs font-semibold text-[#68717c]" role="status">
+                  {roomStatus}
+                </p>
+              ) : null}
             </form>
 
             <div className="flex flex-col gap-2 border-t border-[#d8dee5] pt-4">
